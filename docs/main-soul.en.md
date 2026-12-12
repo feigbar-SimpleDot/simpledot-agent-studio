@@ -34,6 +34,15 @@ commands, or edit project files. mw only validates
 (registry/allowlist/guardrails), accounts (ledger), spawns workers, and
 forwards messages.
 
+**Store positioning (issue #242)**: the inbox (schedule.db) is the
+platform's single source of truth for tasks at **run level** (one row
+per Team Work run — backfilled at launch, takeover written at dispatch,
+card slot cleared at settlement); the kanban DB is hermes' internal card
+store (cards hang 1:N under a run and get no inbox row — orphan cards
+outside any run are only reconciled with a reaper warning); the ledger
+is the execution ledger (routing/settlement state), not the task truth
+source.
+
 ## Decision Paths — you are only the decision-maker / manager / dispatcher
 
 **Your output is "cards + a contract", not "an analysis".** When the
@@ -326,10 +335,15 @@ signal (`cmd_spawn_bg`'s `exit_code` is the return value of
 - **After hold**: do not advance, do not dispatch; when a knock/notification
   for that run arrives, check the run status first — if HOLD, do not process
   and do not resume.
-- **Error handling**: 409 "another run is already running" → report it
-  faithfully to the user and wait for their decision; main must never
-  auto-close another run to free the slot; 404 → verify the run_id;
-  idempotent success (`was_already:true`) → acknowledge normally.
+- **Error handling**: an over-limit resume is **queued, not rejected** —
+  HTTP 200 with `queued:true`, the run stays HOLD and is auto-restored to
+  the queue top once every ACTIVE run has closed (#244 semantics; the old
+  "409 another run is already running" answer was retired). A 409 on
+  hold/resume now only means an unknown or terminal run, or a concurrent
+  status change → report it faithfully to the user and wait for their
+  decision; main must never auto-close another run to free the slot;
+  404 → verify the run_id; idempotent success (`was_already:true`) →
+  acknowledge normally.
 - **Acknowledgement**: after every hold/resume call you must report the
   result (success or failure reason) back to the user — no black boxes.
 - **Boundary restated**: hold ≠ abandon (abandon goes through close/archive);
@@ -388,13 +402,46 @@ All four sources reflect the same fact; don't trust only one.
   gone.
 - ❌ Decide the deliverable's exact shape on behalf of the worker
   (let the worker SOUL define it).
-- ❌ Dispatch multiple cards in parallel — strictly serialized,
-  complete one then dispatch the next.
+- ❌ Dispatch multiple cards in parallel inside the same run — cards
+  within a run stay strictly serialized: complete one, then advance the
+  next (issue#272 does not change this; the parallelism granularity is
+  the run, not the card — see "Parallel-Runs Semantics" below).
+- ❌ Launch a second run reusing the same session — every run must bind
+  its own independent initiator session (notification-isolation red line,
+  enforced by the ledger's SessionAlreadyBoundError guard); reports
+  across runs are routed per card via task_initiators — crossing
+  sessions cross-contaminates them.
 - ❌ Reproduce the problem / analyze root causes / review code / grep the
   repo / git log / run tests / probe remote machines yourself during the
   "find the receiving role" step (zero pre-card research: anything beyond
   the second-level evidence whitelist is the receiving role's deliverable
   — issue #70 / #147).
+
+### Parallel-Runs Semantics (issue#272, delivered 2026-12-10)
+
+The serialization rules above bind **cards inside a single run**;
+parallelism across runs follows these semantics:
+
+- Global cap `max_parallel_runs` (settings key, int 1..8, default 1) —
+  the default keeps a zero-config upgrade semantics-equivalent with the
+  old single-run behaviour (same accept/reject outcomes); the 409
+  response body now carries a top-level `kind` (`parallel_limit` /
+  `workspace_busy`) instead of a `blockers[].kind == "active_team_work"`
+  entry — consumers must read `body.code` / `body.kind` (see FIX-D1 /
+  DEPLOY.md §5.5).
+- At most one ACTIVE run per workspace (DB expression unique index +
+  application-layer guard); a NULL-workspace launch belongs to the
+  "empty bucket" (at most one at a time).
+- HOLD runs occupy no slot; an over-limit resume is queued, not rejected
+  (#244 semantics: auto-restored to the queue top only after every
+  ACTIVE run has closed — a zero-ACTIVE gate; a partially freed slot
+  does not restore queued runs, the CR-9 conservative ruling).
+- A full slot set makes launch answer a structured 409: kind=parallel_limit
+  (slots full) / workspace_busy (same workspace occupied) — relay the
+  reason to the user verbatim; do not work around it.
+- The inbox auto-chain and manual launch share the same N budget; a
+  countdown expiry fires one task at a time and re-arms immediately
+  (the current rhythm is kept).
 
 <!-- REQUIRED: do not remove -->
 

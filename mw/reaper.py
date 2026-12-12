@@ -47,7 +47,9 @@ reaper 的工作是 **"摆事实 + 敲门"**:
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sqlite3
 import time
 from pathlib import Path
 
@@ -72,6 +74,21 @@ from .todo import (
 # RELAY_SCAN_SQL 引用生产 SQL; 若有人放宽 JOIN (如 ACTIVE →
 # IN ('ACTIVE','HOLD')), 守护必红 (变异 M-210-D)。
 TW_RUN_ACTIVE_GATE = "AND (hc.team_work_run_id IS NULL OR twr.status = 'ACTIVE')"
+
+log = logging.getLogger("mw.reaper")
+# issue #242 R-1.6 日志接线 (卡 t_c2b4c9eb, 2026-11-15): reaper 进程 (mw/cli.py
+# cmd_reaper / deploy/main_entry.sh watchdog) 均无 basicConfig/Handler, root
+# logger 走 logging.lastResort (WARNING 级), log.info("[reaper][shadow-criterion]
+# ...") 被级别过滤吞掉, 影子判据 DIFF 占比在生产不可观察 (VERIFY-REPORT §3)。
+# 参照 mw/realtime.py:47-48 先例给 mw.reaper 挂 stdout 之外的 stderr handler 并
+# 降到 INFO —— 纯日志接线, 不改影子判据逻辑、不改任何业务行为。模块级挂点同时
+# 覆盖 console 进程内 reap-once 诊断路径 (同一 logger, 同一 handler)。
+if not log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
 
 RELAY_SCAN_SQL = (
     "SELECT hc.task_id, hc.harvest_status, hc.worker_report "
@@ -499,6 +516,12 @@ def _reap_one_task(row, ledger, hermes_home, base, grace_seconds, registry, resu
             timeout_eff = max(timeout, 2 * sub_min * 60)
         else:
             timeout_eff = timeout
+        # issue #242 R-1.6: 新判据影子模式 —— 「接手时间 vs 该 worker 最后
+        # 响应时间」两时刻比较。只计算 + 记日志 diff (各决策点前落
+        # _shadow_log_diff), 下方旧四件套判据 (started_at + last_progress_at
+        # 顺延 + 活体 + hard_cap) 行为零改动。
+        _shadow = _shadow_takeover_verdict(ledger, task_id, sess, registry,
+                                           now, timeout_eff, grace_seconds)
         if eff_started and (now - eff_started) > timeout_eff + grace_seconds:
             # M1 (BATCH1-DESIGN, #6 期望1): 收尸前先查活体。
             # 活体在 → 不收, 滑宽限 (touch_progress 顺延下一轮判定);
@@ -509,12 +532,14 @@ def _reap_one_task(row, ledger, hermes_home, base, grace_seconds, registry, resu
                 ledger, sess, base, task_id, now)
             if alive and total_elapsed < hard_cap:
                 ledger.touch_progress(task_id)
+                _shadow_log_diff(task_id, _shadow, "keep")
                 results.append({"task_id": task_id,
                               "trigger": "timeout_suppressed_alive",
                               "verdict": "WAIT",
                               "note": _t("reaper.why.suppressed_alive_extend_grace", why=why)})
                 return
             # 不活 或 超硬顶 → 照收尸 (why 附审计)
+            _shadow_log_diff(task_id, _shadow, "reap")
             r = harvest(task_id, ledger=ledger, hermes_home=hermes_home,
                        workspace=ws, registry=registry, spawn_result={
                           "exit_code": 124, "stdout": "",
@@ -546,12 +571,14 @@ def _reap_one_task(row, ledger, hermes_home, base, grace_seconds, registry, resu
                 pass
             silence = now - eff_started
             mins = round(silence / 60, 1)
+            _shadow_log_diff(task_id, _shadow, "keep")
             results.append({"task_id": task_id,
                           "trigger": "todo_waiting_sub",
                           "verdict": "WAIT",
                           "note": _t("reaper.why.waiting_sub_wait",
                                      mins=mins, sub_min=sub_min)})
             return
+        _shadow_log_diff(task_id, _shadow, "keep")
         results.append({"task_id": task_id, "trigger": "todo_working",
                        "verdict": "WAIT",
                        "note": _t("reaper.why.not_suppressed_in_progress", status=todo_status)})
@@ -1966,6 +1993,220 @@ def _notify_post_terminal_output(ledger, results, registry=None,
                           "verdict": "SKIP", "note": str(e)[:120]})
 
 
+# ════════════════════════════════════════════════════════════════════
+# issue #242 R-1.5/R-1.6: 孤儿卡对账告警 + 新判据影子模式
+# (影子 = 只算 + 记日志 diff, 旧四件套判据行为零改动; 旧判据删除留下一迭代)
+# ════════════════════════════════════════════════════════════════════
+
+def _kanban_db_path() -> str:
+    return os.environ.get("MW_KANBAN_DB", "/opt/data/kanban.db")
+
+
+def _ro_kanban_query(sql: str, args=()) -> list[dict]:
+    """kanban.db 只读查询 (mode=ro, 绝不写; 同 schedule._ro_query 纪律)。
+
+    库不存在 / 查询失败 ⇒ 空列表 (对账侧安全降级为 no-op)。
+    """
+    try:
+        c = sqlite3.connect(f"file:{_kanban_db_path()}?mode=ro",
+                            uri=True, timeout=5)
+        try:
+            c.row_factory = sqlite3.Row
+            return [dict(r) for r in c.execute(sql, args)]
+        except sqlite3.Error:
+            return []
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return []
+
+
+# issue #270: 孤儿对账三处减法 —— 时间门 (每 5min 至多一次) + 告警去重
+# (每卡每进程生命周期首见 WARNING, 再见 DEBUG)。模块级状态, 进程重启即
+# 重置 (可接受: 重启本身即新事件)。
+_ORPHAN_RECONCILE_INTERVAL_SEC = 300
+_orphan_reconcile_last_ts = 0.0
+_ORPHAN_ALERTED: set = set()
+
+
+def _orphan_reconcile_due(now=None) -> bool:
+    """issue #270 时间门: 每 5 分钟至多对账一次 (模块级 last_ts 比较,
+    15s 轮询里 1/20 轮执行)。"""
+    global _orphan_reconcile_last_ts
+    ts = time.time() if now is None else now
+    if ts - _orphan_reconcile_last_ts < _ORPHAN_RECONCILE_INTERVAL_SEC:
+        return False
+    _orphan_reconcile_last_ts = ts
+    return True
+
+
+def _reconcile_orphan_cards(ledger, results: list) -> int:
+    """R-1.5: 每 5min 只读扫 kanban.tasks 非终态卡, 不属于任何 run 的
+    (问答卡/直建卡) → log.warning 告警。
+
+    「属于 run」判据 = harvest_contracts 有 team_work_run_id 非空行
+    (launch/add_cards 登记过的卡)。**不进 schedule_tasks** —— R-1.7:
+    run 级模型无卡位, 队列语义零污染。kanban 不可读 / 无孤儿 ⇒ no-op。
+    返回孤儿卡数。
+
+    issue #270 减法: 扫描面只取非终态卡 (终态无僵尸派发风险); 告警按
+    task_id 去重 —— 首见 WARNING, 再见 DEBUG (仅计数, 不刷日志)。
+    """
+    rows = _ro_kanban_query(
+        "SELECT id, title, status FROM tasks "
+        "WHERE status NOT IN ('archived', 'completed', 'failed')")
+    if not rows:
+        return 0
+    orphans = 0
+    for r in rows:
+        tid = r.get("id")
+        if not tid:
+            continue
+        try:
+            owned = ledger.conn.execute(
+                "SELECT 1 FROM harvest_contracts WHERE task_id=? "
+                "AND team_work_run_id IS NOT NULL LIMIT 1",
+                (tid,)).fetchone()
+        except sqlite3.Error:
+            return orphans  # ledger 异常 ⇒ 保守停止, 不误报
+        if not owned:
+            orphans += 1
+            _msg = ("[reaper][orphan-reconcile] 孤儿卡不属于任何 run: "
+                    "task_id=%s status=%s title=%.60s —— 问答卡/直建卡按 "
+                    "R-1.7 不进 schedule_tasks, 仅告警")
+            if tid in _ORPHAN_ALERTED:
+                log.debug(_msg, tid, r.get("status"), (r.get("title") or ""))
+            else:
+                _ORPHAN_ALERTED.add(tid)
+                log.warning(_msg, tid, r.get("status"), (r.get("title") or ""))
+    if orphans:
+        results.append({"task_id": "_meta", "trigger": "orphan_reconcile",
+                        "note": f"orphan_cards={orphans}"})
+    return orphans
+
+
+def _session_last_response_ts(reg_entry, session_id):
+    """worker 最后响应时间 (epoch 秒)。取既有通道 harvest.session_last_msg_ts
+    (worker gateway session messages, 单 endpoint 无写入)。
+    取不到 ⇒ None (fail-closed: 影子判据按「证据不可得」跳过, 不判死)。
+    时间戳兼容 epoch 数值与 ISO 字符串两种形态。"""
+    if not reg_entry or not session_id:
+        return None
+    from .harvest import session_last_msg_ts
+    ts = session_last_msg_ts(reg_entry, session_id)
+    if ts is None:
+        return None
+    try:
+        return float(ts)
+    except (TypeError, ValueError):
+        pass
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(ts)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _shadow_takeover_verdict(ledger, task_id, sess, registry, now,
+                             timeout_eff, grace_seconds) -> dict:
+    """R-1.6 影子判据: 「接手时间 vs 该 worker 最后响应时间」两时刻比较。
+
+    接手时间 = 该 run inbox 行 (schedule_tasks) 的 takeover_at
+    (dispatch 受理时刻写入, R-1.3);
+    最后响应时间 = worker session 最近一条消息时间戳。
+    影子收尸条件 = (now - takeover_at > timeout_eff) 且
+                   (now - 最后响应 > grace_seconds)。
+    任一时刻取不到 ⇒ verdict='skip' (不把「读不到」当「死」)。
+    **只计算, 零行为** —— 调用方仅记日志 diff。
+    """
+    try:
+        row = ledger.get_contract(task_id)
+        run_id = _row_get(row, "team_work_run_id")
+        if not run_id:
+            return {"verdict": "skip", "detail": "no_run"}
+        from . import schedule as _sched
+        srow = _sched.ScheduleStore().get_by_run_id(run_id)
+        takeover_at = (srow or {}).get("takeover_at")
+        if not takeover_at:
+            return {"verdict": "skip", "detail": "no_takeover_at"}
+        prof = _row_get(sess, "profile")
+        sid = _row_get(sess, "session_id")
+        reg_entry = (registry or {}).get(prof) if prof else None
+        last_resp = _session_last_response_ts(reg_entry, sid)
+        if last_resp is None:
+            return {"verdict": "skip", "detail": "last_response_unknown"}
+        takeover_age = now - float(takeover_at)
+        resp_age = now - last_resp
+        detail = (f"takeover_age={int(takeover_age)}s "
+                  f"last_resp_age={int(resp_age)}s "
+                  f"timeout={int(timeout_eff)}s grace={int(grace_seconds)}s")
+        if takeover_age > timeout_eff and resp_age > grace_seconds:
+            return {"verdict": "reap", "detail": detail}
+        return {"verdict": "keep", "detail": detail}
+    except Exception as e:
+        return {"verdict": "skip", "detail": f"error:{type(e).__name__}"}
+
+
+def _shadow_log_diff(task_id, shadow: dict, old_verdict: str) -> None:
+    """影子结论与旧判据结论 diff 日志 (并行对账用, 一版本后删旧判据)。
+
+    old_verdict ∈ {'reap', 'keep'}; 一致 = AGREE, 不一致 = DIFF,
+    影子证据不可得 = UNKNOWN (不计入一致率分母之外的噪声)。
+    """
+    sv = shadow.get("verdict")
+    if sv == "skip":
+        diff = "UNKNOWN"
+    else:
+        diff = "AGREE" if sv == old_verdict else "DIFF"
+    log.info("[reaper][shadow-criterion] task=%s old=%s shadow=%s "
+             "diff=%s detail=%s", task_id, old_verdict, sv, diff,
+             shadow.get("detail", ""))
+
+
+def _drain_resume_queued(ledger: Ledger, results: list[dict],
+                        max_drain: int = 1) -> None:
+    """issue #244 + issue#272 C5: 无 ACTIVE run 时兑现排队最早的 HOLD run。
+
+    reap_once 1.8 步骤的实体 (轮询兜底; 主触发 = console close 收口点)。
+    issue#272 C5: 每轮至多 drain slots_free 个 (Q2: HOLD 不占槽,
+    逐个过 C2 护栏)。与端点侧并发竞态由 resume_team_work 条件 UPDATE +
+    partial UNIQUE INDEX 语句级兜底: 输家拿 0 行 / IntegrityError, 视为
+    no-op 返回。恢复联动复用 schedule.resume_held_tasks_for_run 队顶语义
+    (§1.2.4)。
+    """
+    drained_count = 0
+    while drained_count < max_drain:
+        run_id = ledger.pop_due_resume_queued_run()
+        if not run_id:
+            break
+        try:
+            wrote = ledger.resume_team_work(run_id, actor="reaper")
+        except sqlite3.IntegrityError:
+            return  # 端点侧抢先恢复, no-op
+        if not wrote:
+            return  # 并发下状态已变 (被 close/archive), no-op
+        drained_count += 1
+        resumed_tasks: list[str] = []
+        linkage = "ok"
+        try:
+            from . import schedule as _schedule
+            resumed_tasks = _schedule.resume_held_tasks_for_run(run_id)
+        except Exception as e:
+            linkage = f"failed: {str(e)[:120]}"
+        try:
+            ledger.emit_event("team_work.resumed", "", {
+                "run_id": run_id, "actor": "reaper",
+                "resumed_tasks": resumed_tasks, "schedule_linkage": linkage,
+                "queued_drain": True,
+            })
+        except Exception:
+            pass  # 事件失败不阻断 (与 console 端点同纪律)
+        results.append({"task_id": "_meta", "trigger": "resume_drain",
+                       "verdict": "OK",
+                       "note": (f"resume 排队 run {run_id[:16]}... 自动恢复 "
+                               f"(reaper 兜底, linkage={linkage})")})
+
+
 def reap_once(*, ledger: Ledger, hermes_home: str, base: str,
              grace_seconds: int = 120, registry: dict | None = None) -> list[dict]:
     """扫一轮 ACTIVE team work 下的 PENDING 契约, 对可结算的触发 harvest。
@@ -1973,52 +2214,70 @@ def reap_once(*, ledger: Ledger, hermes_home: str, base: str,
     2026-10-03 重写 (T3): 不再扫 ledger.pending() (会扫到孤儿 / 历史卡,
     reaper 会误激活历史 task);改成先取 ACTIVE run, 再扫该 run 下的 PENDING。
     无 ACTIVE run → 全部 SKIP, 防止灾难性误激活。
+
+    issue#272 C5: 改逐 ACTIVE run 循环 — 每个 ACTIVE run 各自结算各自的
+    current_card, 各自 stuck/hang/null_slot 敲门, 各自 late-completion
+    补结算。跨 run 敲门去重按卡/task 判定 (避免互误触发)。
     """
     results = []
-    # ★ 方案2 (2026-10-04 用户定调): 结算面收敛到 current_card_id 这一张。
-    # ledger 的 current_card_id 是「现在该看谁」的唯一权威, TODO.md 只回答
-    # 「它完成了没」。旧版扫 pending_in_team_work(run_id) 全部 pending 卡,
-    # 等于绕过 ledger 自行决定结算范围 —— 那 ledger 就没有存在意义, 且会
-    # 误结算非当前卡 (170 实测: 首卡未完, 第二张因 workspace 残留旧
-    # TODO.md 的 completed 状态被提前结算)。
-    # 现在: 只结算 current_card_id; current_card 为 NULL (main 尚未 advance)
-    # 时本轮不结算任何卡, 也不敲门 —— 非当前卡是「排队等派」, 不是「卡死」。
-    active_run = ledger.get_active_team_work()
-    if active_run:
-        run_id = active_run["run_id"]
-        cur_card = active_run.get("current_card_id")
-        row = ledger.current_card_contract(run_id, cur_card)
-        pending_rows = [row] if row else []
-        results.append({"task_id": "_meta", "trigger": "reap_scope",
-                       "note": (f"active run {run_id[:16]}... "
-                               f"current_card={cur_card} "
-                               f"(settle scope = current card only)")})
-    else:
-        pending_rows = []
+    
+    # issue#272 C5: 读取全局并行槽位上限 (settings.json max_parallel_runs)
+    from .settings import get_setting
+    max_parallel_runs = get_setting("max_parallel_runs", 1)
+    
+    # issue#272 C5: 逐 ACTIVE run 循环
+    active_runs = ledger.get_active_team_runs()
+    
+    if not active_runs:
+        # 无 ACTIVE run → 全部 SKIP (T3 铁律)
         results.append({"task_id": "_meta", "trigger": "reap_scope",
                        "verdict": "SKIP",
                        "note": "无 ACTIVE team work, reaper 跳过 "
                                "(防误激活历史/孤儿卡, T3 铁律 1)"})
-
-    # 1) harvest 结算 (仅当前活动卡)
-    for row in pending_rows:
-        try:
-            _reap_one_task(row, ledger, hermes_home, base, grace_seconds, registry, results)
-        except Exception as e:
-            results.append({"task_id": row["task_id"], "trigger": "harvest",
-                           "verdict": "ERROR", "error": str(e)[:200]})
-    # 1.5) M3 (BATCH1-DESIGN, #6 期望2): 已收尸 BLOCKED 契约的幂等补
-    # 结算 —— 扫 timeout 收尸遗留的 BLOCKED 行, 重读 TODO.md 已转终态
-    # 则重写结算并让 relay 把新报告投给 main。失败不影响主流程。
-    try:
-        _reap_late_completions(ledger, hermes_home, base, registry,
-                              results, active_run)
-    except Exception as e:
-        results.append({"task_id": "_meta", "trigger": "late_settlement",
-                       "verdict": "ERROR", "error": str(e)[:200]})
+    else:
+        # 遍历每个 ACTIVE run, 各自结算各自的 current_card
+        for active_run in active_runs:
+            run_id = active_run["run_id"]
+            cur_card = active_run.get("current_card_id")
+            # issue#272 C5 fix: cur_card 可能为 None, 此时不结算
+            if cur_card is None:
+                results.append({"task_id": "_meta", "trigger": "reap_scope",
+                               "note": (f"active run {run_id[:16]}... "
+                                       f"current_card=None (waiting for advance)")})
+                continue
+            
+            row = ledger.current_card_contract(run_id, cur_card)
+            pending_rows = [row] if row else []
+            
+            results.append({"task_id": "_meta", "trigger": "reap_scope",
+                           "note": (f"active run {run_id[:16]}... "
+                                   f"current_card={cur_card} "
+                                   f"(settle scope = current card only)")})
+            
+            # 1) harvest 结算 (仅当前活动卡)
+            for harvest_row in pending_rows:
+                try:
+                    _reap_one_task(harvest_row, ledger, hermes_home, base, 
+                                  grace_seconds, registry, results)
+                except Exception as e:
+                    results.append({"task_id": harvest_row["task_id"], 
+                                   "trigger": "harvest",
+                                   "verdict": "ERROR", "error": str(e)[:200]})
+            
+            # 1.5) M3 (BATCH1-DESIGN, #6 期望2): 已收尸 BLOCKED 契约的幂等补
+            # 结算 — 扫 timeout 收尸遗留的 BLOCKED 行, 重读 TODO.md 已转终态
+            # 则重写结算并让 relay 把新报告投给 main。失败不影响主流程。
+            try:
+                _reap_late_completions(ledger, hermes_home, base, registry,
+                                      results, active_run)
+            except Exception as e:
+                results.append({"task_id": "_meta", "trigger": "late_settlement",
+                               "verdict": "ERROR", "error": str(e)[:200]})
+    
+    # 全局步骤 (不属于单 run): claim renewal, orphan reconcile
     # 1.6) issue #77: 远端 worker 续 claim + reclaim 计数口径。
     # gateway dispatcher 按 15min TTL 回收 running 卡, 而它的活体豁免
-    # 要求 (host_local AND worker_pid) —— mw 起的远端 worker 两个都不
+    # 要求 (host_local AND worker_pid) — mw 起的远端 worker 两个都不
     # 满足, 于是 TTL 一到必被误回收 (worker 其实还活着), 且每次回收
     # 吃掉一次 consecutive_failures (阈值 2) ⇒ 第二次即 auto-block。
     # 这里是 reaper 每 15s 一轮的唯一常驻挂点: 有活性证据就 CAS 续
@@ -2031,51 +2290,82 @@ def reap_once(*, ledger: Ledger, hermes_home: str, base: str,
     except Exception as e:
         results.append({"task_id": "_meta", "trigger": "claim_renewal",
                        "verdict": "ERROR", "error": str(e)[:200]})
+    # 1.7) issue #242 R-1.5: 孤儿卡对账告警 — 只读扫 kanban.tasks
+    # 非终态卡, 不属于任何 run 的 (问答卡/直建卡) log.warning。只告警
+    # 不补登 (R-1.7: run 级模型无卡位, 不进 schedule_tasks)。失败不阻断。
+    # issue #270: 时间门 — 每 5 分钟至多对账一次 (15s 轮询里 1/20 轮执行)。
+    if _orphan_reconcile_due():
+        try:
+            _reconcile_orphan_cards(ledger, results)
+        except Exception as e:
+            results.append({"task_id": "_meta", "trigger": "orphan_reconcile",
+                           "verdict": "ERROR", "error": str(e)[:200]})
+    # 1.8) issue #244: resume 排队兜底 — 无 ACTIVE run 时自动兑现排队最早
+    # 的「resume 排队」HOLD run。主触发在 console close 收口点
+    # (drain_resume_queue), 这里是轮询兜底: close 进程崩溃 / drain 调用
+    # 丢失 / 历史存量排队 run。issue#272 C5: 每轮至多 drain slots_free 个
+    # (Q2: HOLD 不占槽, 逐个过 C2 护栏)。失败不阻断。
+    if not active_runs:
+        # issue#272 C5: 计算 slots_free = max_parallel_runs - count_active
+        count_active = ledger.count_active_runs()
+        slots_free = max(0, max_parallel_runs - count_active)
+        if slots_free > 0:
+            try:
+                _drain_resume_queued(ledger, results, max_drain=slots_free)
+            except Exception as e:
+                results.append({"task_id": "_meta", "trigger": "resume_drain",
+                               "verdict": "ERROR", "error": str(e)[:200]})
+    
     # 2) 报告中继: 把落账的 worker 报告转发回发起 session, 叫醒 main
     try:
         _notify_main_of_reports(ledger, results, registry=registry)
     except Exception as e:
         results.append({"task_id": "_meta", "trigger": "relay",
                        "verdict": "ERROR", "error": str(e)[:200]})
-    # 3) 敲门: 仅对当前活动卡生效 (方案2: 非当前卡是排队, 不是卡死)
-    # commit 4: stuck_after_min 通过 env 注入 (默认 30, 配 MW_REAPER_STUCK_MIN=5)
-    # F4: 提到 try 外 —— 3.5 的兜底敲门也依赖它, 不能让 step3 的异常
-    # 把它变成未定义变量。
+    
+    # 3) 敲门三件套: issue#272 C5 改为逐 ACTIVE run 循环
     stuck_after_min = int(os.environ.get("MW_REAPER_STUCK_MIN", "30"))
-    try:
-        _notify_main_of_stuck(ledger, base, results, registry=registry,
-                              stuck_after_min=stuck_after_min,
-                              active_run_id=(active_run["run_id"] if active_run else None),
-                              current_card_id=(active_run.get("current_card_id")
-                                             if active_run else None))
-    except Exception as e:
-        results.append({"task_id": "_meta", "trigger": "stuck_notify",
-                       "verdict": "ERROR", "error": str(e)[:200]})
-    # 3.3) F9: worker session 挂死检测 —— SSE 流静默 + 非 run.completed
-    # + TODO.md 仍 working。补 stuck(30min)/timeout(32min) 对"流断了
-    # 没交卷"反应太慢的盲区。只敲 main 报 SESSION_HUNG, 不 auto-close。
     hang_after_s = int(os.environ.get("MW_REAPER_HANG_AFTER_S", "300"))
-    try:
-        _notify_main_of_session_hang(
-            ledger, base, results, registry=registry,
-            hang_after_s=hang_after_s,
-            active_run_id=(active_run["run_id"] if active_run else None),
-            current_card_id=(active_run.get("current_card_id")
-                            if active_run else None))
-    except Exception as e:
-        results.append({"task_id": "_meta", "trigger": "session_hang",
-                       "verdict": "ERROR", "error": str(e)[:200]})
-    # 3.5) F4 (issue #205): 纯 run 级活性敲门 —— run ACTIVE 但
-    # current_card_id=NULL 且槽位闲置超窗时敲一次「advance 或 close」。
-    # 判定全 run 级、自失效; 报告重投由 relay (红线通道) 负责。
-    # 放在 stuck 之后: 有当前卡时本函数直接 return, 不重复。
-    try:
-        _notify_null_slot(ledger, active_run, results, registry=registry,
-                         stuck_after_min=stuck_after_min, base=base)
-    except Exception as e:
-        results.append({"task_id": "_meta", "trigger": "null_slot_knock",
-                       "verdict": "ERROR", "error": str(e)[:200]})
-    # 3.7) issue #114: 终态卡新产出告警 —— 已结算 (终态) 的卡在工作区
+    
+    for active_run in active_runs:
+        run_id = active_run["run_id"]
+        current_card_id = active_run.get("current_card_id")
+        
+        # 3.1) stuck 敲门 (每个 run 独立判定, 按卡去重避免互误触发)
+        try:
+            _notify_main_of_stuck(ledger, base, results, registry=registry,
+                                 stuck_after_min=stuck_after_min,
+                                 active_run_id=run_id,
+                                 current_card_id=current_card_id)
+        except Exception as e:
+            results.append({"task_id": "_meta", "trigger": "stuck_notify",
+                           "verdict": "ERROR", "error": str(e)[:200]})
+        
+        # 3.3) F9: worker session 挂死检测 — SSE 流静默 + 非 run.completed
+        # + TODO.md 仍 working。补 stuck(30min)/timeout(32min) 对"流断了
+        # 没交卷"反应太慢的盲区。只敲 main 报 SESSION_HUNG, 不 auto-close。
+        try:
+            _notify_main_of_session_hang(
+                ledger, base, results, registry=registry,
+                hang_after_s=hang_after_s,
+                active_run_id=run_id,
+                current_card_id=current_card_id)
+        except Exception as e:
+            results.append({"task_id": "_meta", "trigger": "session_hang",
+                           "verdict": "ERROR", "error": str(e)[:200]})
+        
+        # 3.5) F4 (issue #205): 纯 run 级活性敲门 — run ACTIVE 但
+        # current_card_id=NULL 且槽位闲置超窗时敲一次「advance 或 close」。
+        # 判定全 run 级、自失效; 报告重投由 relay (红线通道) 负责。
+        # 放在 stuck 之后: 有当前卡时本函数直接 return, 不重复。
+        try:
+            _notify_null_slot(ledger, active_run, results, registry=registry,
+                             stuck_after_min=stuck_after_min, base=base)
+        except Exception as e:
+            results.append({"task_id": "_meta", "trigger": "null_slot_knock",
+                           "verdict": "ERROR", "error": str(e)[:200]})
+    
+    # 3.7) issue #114: 终态卡新产出告警 — 已结算 (终态) 的卡在工作区
     # 仍有结算后的新文件写入/git 活动时, 敲一次 main (每 task 只一次,
     # 事件即去重戳)。开关 MW_REAPER_POST_TERMINAL_ALERT 默认开, 检测
     # 失败静默跳过, 不影响后续步骤。
@@ -2083,7 +2373,8 @@ def reap_once(*, ledger: Ledger, hermes_home: str, base: str,
         _notify_post_terminal_output(ledger, results, registry=registry)
     except Exception as e:
         results.append({"task_id": "_meta", "trigger": "post_terminal_output",
-                        "verdict": "ERROR", "error": str(e)[:200]})
+                       "verdict": "ERROR", "error": str(e)[:200]})
+    
     # 4) resume 请求消费 (main→worker 续作通道)
     from .pipeline import resume_task
     max_resumes_per_round = int(os.environ.get("MW_REAPER_MAX_RESUMES", 10))
@@ -2143,15 +2434,15 @@ def reap_once(*, ledger: Ledger, hermes_home: str, base: str,
 
 
 def run_loop(*, interval: int = 15, **kw):
-    print(f"[reaper] started, interval={interval}s, base={kw.get('base')}")
+    log.info(f"[reaper] started, interval={interval}s, base={kw.get('base')}")
     hb = Path(kw.get("base", ".")) / "reaper_heartbeat"
     while True:
         try:
             rs = reap_once(**kw)
             for r in rs:
-                print(f"[reaper] {r['task_id']} {r['trigger']} → {r.get('verdict', '?')}")
+                log.info(f"[reaper] {r['task_id']} {r['trigger']} → {r.get('verdict', '?')}")
         except Exception as e:
-            print(f"[reaper] round error: {e}")
+            log.info(f"[reaper] round error: {e}")
         # 每轮同步 fsnotify watcher: 新 ACTIVE run 出现 / run 切换 / run 关闭
         # 时重挂订阅。run 没变时 sync_watcher 是 no-op (O(1) 比较)。
         # 没有这一步, reaper 启动后才 launch 的 run 永远没有 watcher 挂上
@@ -2164,24 +2455,40 @@ def run_loop(*, interval: int = 15, **kw):
             if w is not None:
                 cur = getattr(run_loop, "_last_watched_run", None)
                 if cur != w._run_id:
-                    print(f"[reaper] fsnotify watcher attached → run {w._run_id[:16]}")
+                    log.info(f"[reaper] fsnotify watcher attached → run {w._run_id[:16]}")
                     run_loop._last_watched_run = w._run_id
         except Exception as e:
-            print(f"[reaper] sync_watcher failed: {e}")
+            log.info(f"[reaper] sync_watcher failed: {e}")
         try:
             hb.write_text(str(time.time()))
         except OSError:
             pass
         # 像素办公室事件桥: 按 ledger 单线权威(current_card_id)同步像素场景。
         # 开关关 / sidecar 没起时是零成本 no-op(内部探测失败即返回)。
+        # issue#272 C5: 多 run 并行期降级 — 仅单 run 时同步像素,
+        # 多 run 时跳过 (避免跨 run 场景混淆)。
         try:
             from .pixel_bridge import tick as pixel_tick
             from .pixel_proxy import pixel_enabled
-            if pixel_enabled():
-                n = pixel_tick(kw.get("ledger"),
+            from .settings import get_setting
+            
+            # issue#272 C5: 读取并行槽位上限, 判断是否降级
+            max_parallel_runs = get_setting("max_parallel_runs", 1)
+            ledger = kw.get("ledger")
+            if ledger:
+                count_active = ledger.count_active_runs()
+                is_parallel_mode = count_active > 1 or max_parallel_runs > 1
+            else:
+                is_parallel_mode = False
+            
+            if pixel_enabled() and not is_parallel_mode:
+                n = pixel_tick(ledger,
                               hermes_home=kw.get("hermes_home", ""))
                 if n:
-                    print(f"[reaper] pixel_bridge: {n} worker 场景变化")
+                    log.info(f"[reaper] pixel_bridge: {n} worker 场景变化")
+            elif is_parallel_mode:
+                # issue#272 C5: 多 run 并行模式, pixel_bridge 降级跳过
+                log.debug("[reaper] pixel_bridge: 多 run 并行模式, 跳过像素同步")
         except Exception as e:
-            print(f"[reaper] pixel_bridge failed: {e}")
+            log.info(f"[reaper] pixel_bridge failed: {e}")
         time.sleep(interval)

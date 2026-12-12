@@ -126,6 +126,10 @@
   "console.note.first_dispatch_failed": "第一张卡派发失败; run 已自动 close, 可重 launch",
   "console.note.launch_ok_base": "已建 run + 登记全部卡 + 派发第一张。后续卡: main complete 当前卡后 POST /api/team-work/<run_id>/advance 推进。",
   "console.note.launch_skipped_suffix": " 跳过 {n} 步 (include=false); ledger 不记录被跳过的卡, 审计见 skipped_steps 字段。",
+  "console.err.plugin_enabled_bool": "enabled 必须是布尔值",
+  "console.err.plugin_name_invalid": "插件名非法",
+  "console.err.plugin_unreadable": "插件不存在或配置不可读",
+  "console.note.plugins_get": "插件从 plugins/ 目录发现; 启用/停用 = 控制台设置页操作 (写入 enabled.json), 插件进程起停重启容器后生效。配置值写回各插件 plugin.json — 生效时机由插件自身决定。",
   "console.note.reaper_diag_intro": "诊断 stuck 卡的 TODO.md 扫描路径, 每张卡是否会被 reaper 触发。",
   "console.note.reaper_offline_hint": "如果 reaper_processes 为空 → reaper 没跑, 走 /api/reaper/reap-once 手动触发",
   "console.note.reaper_reap_done": "reap_once 跑完一轮。 之后查 /api/tasks 看卡状态变化。",
@@ -230,5 +234,7 @@
   "schedule.err_gateway_probe": "gateway 状态暂不可探测, 暂不能立即执行",
   "schedule.err_countdown_inactive": "当前没有进行中的倒计时, 无法立即执行",
   "schedule.err_no_pending_task": "没有待执行任务",
+  "schedule.err_parallel_limit": "并行槽位已满, 任务已排队, 槽位释放后自动开始",
+  "schedule.err_workspace_busy": "该 workspace 已有 run 进行中, 任务已排队, 其结束后自动开始",
   "schedule.err_session_create_failed": "创建 gateway 会话失败"
 }

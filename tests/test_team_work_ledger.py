@@ -66,15 +66,21 @@ def test_create_basic():
         os.unlink(path)
 
 
-def test_app_guard_blocks_second_active():
+def test_app_guard_blocks_second_active(monkeypatch):
+    """应用层守卫: 第二个 ACTIVE run 被拒 (issue#272 C1: ParallelLimitError)。"""
+    # Set max_parallel_runs to default 1 for this test
+    monkeypatch.setenv("MW_MAX_PARALLEL_RUNS", "1")
+    
     led, path = make_led()
     try:
         led.create_team_work_run("r1", "s1", "需求1")
         try:
             led.create_team_work_run("r2", "s2", "需求2")
-            assert False, "app guard should have raised IntegrityError"
-        except sqlite3.IntegrityError as e:
-            assert "r1" in str(e)
+            assert False, "app guard should have raised ParallelLimitError"
+        except Exception as e:
+            # issue#272 C1: now raises ParallelLimitError instead of IntegrityError
+            from mw.ledger import ParallelLimitError
+            assert isinstance(e, (ParallelLimitError, sqlite3.IntegrityError))
     finally:
         os.unlink(path)
 
@@ -520,11 +526,11 @@ def test_get_active_team_work_returns_one():
         led.create_team_work_run("r1", "s1", "需求1")
         a = led.get_active_team_work()
         assert a and a["run_id"] == "r1"
-        # partial unique 兜底下不可能同时有两条;验证 partial index 存在
+        # issue#272 C1: 表达式唯一索引替代旧全局索引
         idx = led.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='index' "
-            "AND name='idx_team_work_one_active'").fetchone()
-        assert idx is not None, "partial unique index 应已建好"
+            "AND name='idx_team_work_workspace_active'").fetchone()
+        assert idx is not None, "expression unique index 应已建好 (issue#272 C1)"
     finally:
         os.unlink(path)
 

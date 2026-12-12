@@ -30,7 +30,9 @@ sys.path.insert(0, str(ROOT))
 
 import mw.console as console  # noqa: E402
 
-# SETTINGS_DEFAULTS 里全部 7 个字符串键 (类型闸/并发写共用)
+# SETTINGS_DEFAULTS 里全部字符串键 (类型闸/并发写共用)。
+# PLUGIN-ARCH s2: notify_* 4 键随插件迁出设置页 (plugins/notify/plugin.json)
+# ⇒ 字符串键 8 → 7; notify_confidence_threshold 本就是 float 键, 不入本集。
 STR_KEYS = [k for k, v in console.SETTINGS_DEFAULTS.items()
             if isinstance(v, str)]
 

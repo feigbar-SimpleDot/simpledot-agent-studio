@@ -78,6 +78,19 @@ If you need to expose it to the public internet, configure your own security pol
 - [Getting started walkthrough](https://youtu.be/2eWsBmwHzT0?si=NDQCfmLtZHU50LLt)
 - [Advanced walkthrough](https://youtu.be/ymXLxXRYZWk?si=K2SMFhe5qWcQah89)
 
+## Plugin system
+
+The platform supports self-contained plugins under `plugins/`: one directory
+per plugin (`plugin.json` self-description + `start.sh`), activation via
+`enabled.json` plus a container restart, and a fault-isolated loader that
+never lets a broken plugin block platform startup. Each enabled plugin's
+config keys are rendered dynamically in the console settings page and saved
+back to `plugin.json`.
+
+- Full development guide: [docs/PLUGIN-DEV.md](docs/PLUGIN-DEV.md)
+- Authoritative spec: [design.md §12](design.md)
+- Reference implementation: [`plugins/notify/`](plugins/notify/)
+
 ## Acknowledgements
 
 This platform stands on the shoulders of these open-source projects:

@@ -1,0 +1,93 @@
+# 01-persistent-volumes.yaml — 静态 hostPath PV/PVC (方案 A, 定稿)
+# 依据: docs/k3s-eval/K3S-DEPLOY-EVAL.md §3.2 + 用户拍板 Q1(单节点)/Q4(代码 hostPath A1)/Q7(无 webui/pixel)
+# 纪律: 全部 storageClassName: "" (静态绑定) + persistentVolumeReclaimPolicy: Retain
+# 路径变量: __HOST_DATA_ROOT__ 由 k3s_install.sh 渲染 (唯一改动点 = 脚本顶部 HOST_DATA_ROOT)
+# 属主: 宿主目录由 k3s_install.sh 预先 chown -R 10000:10000 (容器 hermes uid, install.sh:170 同纪律)
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-share-workspace
+spec:
+  capacity: { storage: 50Gi }
+  accessModes: [ReadWriteMany]        # 要求1: main + 全部 worker 共享 (单节点天然 RWX)
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath: { path: __HOST_DATA_ROOT__/share_workspace, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: pvc-share-workspace, namespace: hermes-agents }
+spec:
+  accessModes: [ReadWriteMany]
+  resources: { requests: { storage: 50Gi } }
+  volumeName: pv-share-workspace
+  storageClassName: ""
+---
+# 要求2: main 的 mw_data (ledger.db / registry.json / settings.json / workflows.yaml)
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-mw-data
+spec:
+  capacity: { storage: 10Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath: { path: __HOST_DATA_ROOT__/mw_data, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: pvc-mw-data, namespace: hermes-agents }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+  volumeName: pv-mw-data
+  storageClassName: ""
+---
+# 要求3: main 的 /opt/data (kanban.db / config.yaml / skills / mw-deps / gateway.sock)
+# 注意: 必须 Linux 本地盘 (sqlite+flock+socket 组合禁上 NFS/virtiofs, 评估 §1.6-E95)
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-main-opt-data
+spec:
+  capacity: { storage: 20Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath: { path: __HOST_DATA_ROOT__/optdata/main, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: pvc-main-opt-data, namespace: hermes-agents }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 20Gi } }
+  volumeName: pv-main-opt-data
+  storageClassName: ""
+---
+# 代码卷 (子方案 A1: 宿主 git pull, 容器直挂 — 对齐 main.compose.yaml:49-50)
+# PLUGIN-ARCH §4.5.5 (R1, 2026-12-11): accessModes ReadOnlyMany → ReadWriteOnce —
+# kubelet enforces read-only at the VOLUME level (mount-level readOnly removal alone
+# would NOT make the plugins subPath writable; main verified empirically 2026-12-11).
+# Single-node hostPath: ReadWriteOnce semantics hold. Worker containers do not mount
+# the code volume (verified — no side effect; test_plugin_deploy_mounts.py D3 pins it).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv-code
+spec:
+  capacity: { storage: 5Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath: { path: __HOST_DATA_ROOT__/code, type: Directory }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: pvc-code, namespace: hermes-agents }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 5Gi } }
+  volumeName: pv-code
+  storageClassName: ""

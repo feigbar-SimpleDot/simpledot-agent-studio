@@ -170,6 +170,11 @@ PYBOOT
     fi
 fi
 
+# plugins loader (PLUGIN-ARCH): 按 enabled.json 扫描 plugins/ 并逐个启动
+# 启用插件的默认启动脚本; 单插件任何问题只跳过+留痕, 绝不阻塞平台启动。
+# 一次性进程(非 watchdog): 每容器生命周期只跑一次, 无重入问题。
+python3 -m mw.plugins || echo "[entry] plugins loader failed (non-fatal)" >&2
+
 # reaper watchdog (background)
 # 2026-10-04: added MW_REAPER_STUCK_MIN=5 (commit 4 / design.md §5.0:
 # replaces the old 30-min fallback threshold)

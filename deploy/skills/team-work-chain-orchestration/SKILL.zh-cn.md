@@ -19,6 +19,11 @@ mw-task-dispatch 覆盖单卡下发；本 skill 覆盖多卡链（launch → 逐
 平台端口：mw web = `http://127.0.0.1:8700`，账本 = `/mw_data/ledger.db`，
 mw 代码 = `/opt/mwroot/mw/`（行为存疑时直接读源码，比猜快）。
 
+**三库定位（issue #242）**：inbox（schedule.db）= 平台任务唯一真相源（**run 级**）——
+每个 run 的 inbox 行由 mw 自动落（launch 补建、dispatch 写接手、结算清卡），无需手工登记；
+kanban = hermes 内部卡库（卡 1:N 挂 run、不进 inbox，run 外孤儿卡仅由 reaper 对账告警）；
+ledger = 执行台账（路由/结算状态），不是任务真相源。
+
 ## 下发前资料准备（需求引用外部私有仓库时）
 
 需求指向私有 Gitea/GitHub 仓库时，**main 在 launch 前把所需文档预取到
@@ -114,9 +119,9 @@ worker 提示词里**只有项目根 `<project_workspace>/TODO.md` 的路径指�
 | 角色 | 决策路径 | 卡片验收口径只写 | 明确不写(归属) |
 |---|---|---|---|
 | product-manager | `requirement` | 需求/验收标准文档 (REQ/ACCEPT) | 不写代码、不做技术选型承诺 |
-| coder (实现) | — | 代码改动+commit + 静态自检: bash -n/py_compile、pytest 单测套件、i18n --strict、grep 断言 | **不跑部署/不起容器/不上 170/不做浏览器实测** → 归 tester |
+| coder (实现) | — | 代码改动+commit + 静态自检: bash -n/py_compile、pytest 单测套件、i18n --strict、grep 断言 | **不跑部署/不起容器/不上测试机 (k3s)/不做浏览器实测** → 归 tester |
 | code-review | — | **只检代码规范**: 风格/命名/约定一致性、安全规范(输入校验/权限模式)、错误处理、接口契约、明显逻辑缺陷, 读 diff 出报告 (REVIEW*.md, verdict) | 不修代码、**不做任何测试**(不跑测试套件、不起环境、不做探针复现) → 实证/复现/回归全部归 tester |
-| tester | — | 运行期/真机验证: 部署脚本实跑、起容器/compose、170 场景矩阵、端到端差异验证、回归套件失败集比对、浏览器冒烟 | 不修代码 (发现问题写报告, main 建回流卡) |
+| tester | — | 运行期/真机验证: 部署脚本实跑、起容器/compose、测试机 (k3s) 场景矩阵、端到端差异验证、回归套件失败集比对、浏览器冒烟 | 不修代码 (发现问题写报告, main 建回流卡) |
 | system-engineer | `technical` | **故障排查/分析定位** (用户 2026-10-18 明示): 接手问题/issue 做根因分析、复现定位, 产出**精确修复方案**文档 (点名文件/位置/改法/影响面/验证要点) | 不亲自改代码——方案实施归 coder |
 | doc_audit | — | repo tracked 文档 vs 代码实态一致性 | 不审计过程文档、不碰代码 |
 | main | 路由入口 | 产物存在性+verdict → complete/轮转/advance/回流裁决 | **绝不亲自施工/复跑 tester 核验** (角色铁律); 唯一裁决场景=上游口径冲突 |
@@ -473,6 +478,7 @@ advance 端点有内置守卫生效：派发前必查项目根 TODO.md『当前�
   拒 advance 重写，不让空卡进 run 占用槽位。
 ## 口径与范围
 
+- **多 run 并行语义 (issue#272, 2026-12-10 交付)**: 单条链 (run) 内「一张卡一轮」的流程不变 — advance 严格串行, complete 一张再派下一张; 跨 run 至多 `max_parallel_runs` (设置项, int 1..8, 默认 1) 条 ACTIVE run 并行, 每 workspace 至多 1 条 ACTIVE (NULL workspace 归「空桶」单占); 每 run 必须绑独立 initiator session (通知隔离红线, 复用同 session 起第二 run 会被 SessionAlreadyBoundError 拒); 满额时 launch 返结构化 409 (顶层 kind=parallel_limit / workspace_busy), resume 超限走排队受理不拒绝 (#244 语义, 仅当全部 ACTIVE run 收口 (零 ACTIVE) 后自动恢复回队顶, 部分空槽不兑现 — CR-9 保守口径)。测试纪律的「测试机」现为 k3s (旧 170 已拆除) — 部署/测试前「有任务在跑」检查用多 run 版, 见任务工作区的测试纪律 runbook。
 - **doc_audit 卡范围 = 仅 repo/ 内 tracked 文档** (用户 2026-10-17 issue#46 修正): 项目 workspace 根 docs/ 的过程文档 (REQ/UX/ARCH/REVIEW/TEST/FIX-NOTES) 不是审计对象, 只作背景交叉引用; 下发与 TODO ⚠ 行都要写明, 否则审计会对过程文档出一堆越界判定。
 - **mw.cli resume 中途改口径**: 选项是 `--instruction-file` (连字符, 非 --instruction_file); 指令内容先把全角标点 (（）：，。；) 替换成半角再落盘, 避 tirith homoglyph 拦截; 入队后 ≤15s reaper 执行, 读 worker session messages 确认指令落地 (搜关键词)。
 

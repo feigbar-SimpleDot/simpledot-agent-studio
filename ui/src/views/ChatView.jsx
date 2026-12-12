@@ -751,11 +751,11 @@ function buildSlashCommands(t) {
 }
 
 // ── issue #211: 弹窗附件 (发起多智能体协作) ──────────────────────────
-// 上限常量与后端对齐: 单文件 20MB = mw/console.py UPLOAD_MAX_BYTES
-// (console.py:149), 5 个/任务 = PLAN-T §1.2 边界定稿。前端选择时预检,
-// 超限/超数不发请求 (服务端 20MB 闸为双保险)。
+// 上限常量与后端对齐: 单文件 200MB = mw/console.py UPLOAD_MAX_BYTES
+// (console.py:158, docs/upload-200mb/PLAN.md §3.2), 5 个/任务 = PLAN-T §1.2
+// 边界定稿。前端选择时预检, 超限/超数不发请求 (服务端 200MB 闸为双保险)。
 const TW_ATTACH_MAX_FILES = 5
-const TW_ATTACH_MAX_BYTES = 20 * 1024 * 1024
+const TW_ATTACH_MAX_BYTES = 200 * 1024 * 1024
 
 // detail 附件清单拼装 (协议级格式, PLAN-T §1.4 / s4 契约
 // tests/test_issue211_upload_contract.py ATTACH_DETAIL 逐字对齐):
@@ -1539,7 +1539,13 @@ const ChatView = React.forwardRef(function ChatView(
           body: JSON.stringify({ name: f.name, data: dataUrl }),
         })
         const d = await res.json().catch(() => ({}))
-        if (!res.ok) throw new Error(d.error || t('chat.errors.upload_failed', { status: res.status }))
+        if (!res.ok) {
+          // docs/upload-200mb/PLAN.md §3.2: 超限按 status 413 / 短码结构化判别
+          // (含横切闸 payload_too_large 形态), 映射本地化文案; 其余保持原样。
+          if (res.status === 413 || d.error === 'attachment_too_large')
+            throw new Error(t('chat.team_work_modal.attach_too_large'))
+          throw new Error(d.error || t('chat.errors.upload_failed', { status: res.status }))
+        }
         setPendingFiles((p) => [...p, { name: d.name, path: d.path, bytes: d.bytes }])
       }
     } catch (e) {
@@ -1681,8 +1687,9 @@ const ChatView = React.forwardRef(function ChatView(
 
   // ── issue #211: 弹窗附件上传 (选择即上传, 复用聊天附件 /api/upload 模式) ──
   // 单文件上传: FileReader → dataURL → POST /api/upload → 绝对路径回填条目。
-  // 服务端 20MB 闸文案(「附件超过 20MB 上限」)映射本地化 attach_too_large,
-  // 其余失败统一 attach_upload_failed (条目红字 + 可移除后重选重试)。
+  // 服务端超限按结构化判别 (status 413 / attachment_too_large, PLAN §3.2)
+  // 映射本地化 attach_too_large, 其余失败统一 attach_upload_failed
+  // (条目红字 + 可移除后重选重试)。
   const uploadTwFile = async (entryId, file) => {
     try {
       const dataUrl = await new Promise((resolve, reject) => {
@@ -1698,7 +1705,10 @@ const ChatView = React.forwardRef(function ChatView(
       })
       const d = await res.json().catch(() => ({}))
       if (!res.ok || !d.ok || !d.path) {
-        const err = new Error(String(d.error || '').includes('20MB') ? 'too_large' : 'upload_failed')
+        // docs/upload-200mb/PLAN.md §3.2: 结构化判别替代 '20MB' 文案子串
+        // (status 413 同时覆盖横切闸 payload_too_large 形态, 双保险)。
+        const tooLarge = res.status === 413 || d.error === 'attachment_too_large'
+        const err = new Error(tooLarge ? 'too_large' : 'upload_failed')
         throw err
       }
       setTwFiles((p) => p.map((f) => (f.id === entryId

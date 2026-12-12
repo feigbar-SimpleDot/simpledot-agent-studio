@@ -366,6 +366,11 @@ ssh <host> 'docker cp /tmp/registry.json hermes_main:/opt/mwroot/mw/registry.jso
 | Worker needs a desktop GUI | see design.md §9: bare metal + peekaboo MCP / Hermes peer |
 | Need a fuller WebUI | embed hermes-webui, see §3.1 below |
 | Render worker live status as pixel animations | embed pixel-agents, see §3.2 below |
+| Enable / disable a plugin | edit `plugins/enabled.json` (a JSON array of plugin directory names, order = start order) + restart the container (`docker restart hermes_main`) — **or** use the console settings page's plugin section (PLUGIN-UI: an Enable/Disable action per plugin card writes the same `enabled.json` atomically, `PUT /api/plugins/<name>/enabled`, and the response carries the full post-write projection so the UI updates in place). There is **no hot-switch settings key** — activation is manifest + restart only (design.md §12.3); the console action changes the manifest, process start/stop still needs the restart. The shipped default is `[]` = no plugin enabled (notify off by default) |
+| Tune a plugin's config keys | console settings page "Plugin Configuration" section (dynamic — renders each `plugins/<name>/plugin.json` config section and saves write back to the same file), or edit `plugins/<name>/plugin.json` directly; the two entries are equivalent, one file is the source of truth (design.md §12.7). When a change takes effect is up to the plugin itself (notify re-reads every tick ⇒ next scan cycle; a startup-only reader needs a container restart). Adding a *new* config key = hand-editing `plugin.json` — the UI only edits existing keys. Final clamping/coercion lives on the plugin read side; env fallbacks (`NOTIFY_*`) remain as deployment/test injection points |
+| Notification model endpoint override (deployment fallback) | declare `- NOTIFY_LLM_BASE_URL=...` and `- NOTIFY_LLM_API_KEY=...` in `deploy/main.compose.yaml` `environment:` (same `env_file:` caveat as the `MW_FRESH_EPSILON_S` row — a bare `.env` entry alone does NOT reach the container). Normally not needed: the plugin reads the same `model:` section of the container's `config.yaml` as main itself. The api key appears only in memory and request headers, never in any log or prompt |
+| Notification path overrides (test/deployment injection points) | `MW_NOTIFY_STATE_DB` (default `${MW_HERMES_HOME:-/opt/data}/state.db`, opened `mode=ro` only), `MW_NOTIFY_STATE` (default `${MW_HOME:-/mw_data}/notify_state.json` — the scan cursor; see the caveat below), `MW_NOTIFY_CONFIG` (default `${HERMES_HOME:-/opt/data}/config.yaml`), `MW_NOTIFY_LEDGER` (default `${MW_HOME:-/mw_data}/ledger.db`, read-only task→workspace resolution) |
+| Notification echo-gate markers / per-tick batch cap | `NOTIFY_INJECTION_MARKERS` (extra system-injection prefixes beyond the built-in `【mw ` family, comma-separated — messages starting with any marker are skipped so reaper relays never produce echo notifications) and `NOTIFY_BATCH_LIMIT` (default 20, unset/empty = silent default) — both env-only, declare in compose `environment:` like the rows above |
 
 ### 3.1 Embed hermes-webui (optional)
 
@@ -518,6 +523,8 @@ an upgrade).
 | Cron data source returns 503 (the `error` field is the fixed string `cron 数据源不可用` on every locale — the backend does not localize this message) | cron bridge subprocess exited non-zero | read the tail of the console log: `./data/mw_data/logs/console.log` (host path) — look for lines containing `[cron-bridge] rc=`; the same file is `/mw_data/logs/console.log` inside the container. The line only falls back to stderr (`docker logs hermes_main`) when the log file itself is not writable. |
 | Chat sent, no reply | Model endpoint unreachable or wrong key | This is a Hermes config issue: check `model.base_url` in container's `config.yaml`, `curl <base_url>/models` for self-test |
 | Worker write to shared volume rejected | missing `HERMES_WRITE_SAFE_ROOT` | add that env to the worker compose |
+| Main-side `write_file`/`patch` to `/share_workspace` rejected (safe root shows `/opt/data` only) | `deploy/main.compose.yaml` lacked `HERMES_WRITE_SAFE_ROOT` (issue #261) | add `- HERMES_WRITE_SAFE_ROOT=/opt/data:/share_workspace` to the main compose environment (both roots required — the variable is an allowlist superset, omitting `/opt/data` breaks main's own HERMES_HOME writes), then re-create the container (`docker compose ... up -d`) and verify `docker exec hermes_main printenv HERMES_WRITE_SAFE_ROOT` |
+| Restarting the gateway interrupts in-flight runs; `gateway.log` shows `drain timed out after 0.0s` | upstream default `restart_drain_timeout=0` (interrupt immediately), never overridden in this deploy (issue #256) | the compose templates now set `- HERMES_RESTART_DRAIN_TIMEOUT=60` plus `stop_grace_period: 90s` (grace must exceed the drain window or docker's default 10s SIGKILLs first); re-deploy and verify `docker exec hermes_main printenv HERMES_RESTART_DRAIN_TIMEOUT` = `60` |
 | Task dispatched but always pending | profile not registered / worker unreachable | check worker in console; `curl <worker_api>/health` |
 | pixel-agents sidecar fails with `Cannot find module '@fastify/cors'` | mounted dir is bare package or source | `PIXEL_OFFICE_DIR` must be the `npm install pixel-agents` **project root** (contains `node_modules/`) |
 | pixel-agents tab visible but iframe stuck on Idle | page just opened, no first reaper tick yet | wait <= 15s; or confirm ledger has an ACTIVE run with non-empty `current_card_id` (`docker exec hermes_main sqlite3 /mw_data/ledger.db "SELECT * FROM team_work_runs WHERE status='ACTIVE'"`) |
@@ -530,6 +537,7 @@ an upgrade).
 | Most workers show as *offline* in the console but their containers are up | the registered `api_url` points at a published host port, so calls go through `docker-proxy` inside the VM, which drops them under load; also check the VM memory (§4.7) | see §4.6 — register `http://hermes_<name>:8642` (container-internal address) |
 | The hold endpoint returns 409 "state changed concurrently" or never takes effect, or console endpoints answer `500 internal_error` after an upgrade | the issue #210 CHECK migration did not complete — since issue #214 a sqlite-level error inside the store init path is **not** swallowed: the migration raises `RuntimeError`, `Ledger()` construction fails, and the transaction rolls back (no half-migrated schema is left in place); the console process itself keeps running and the affected endpoints answer `500 internal_error` with the failure logged | check the live DDL: `sqlite3 /mw_data/ledger.db "SELECT sql FROM sqlite_master WHERE name='team_work_runs'"` — it must contain `'HOLD'`; if it does not, restore the pre-migration backup `ledger.db.pre-hold-migration` (see §5.4) and restart |
 | `${MW_HOME}` gained a `ledger.db.pre-hold-migration` file after an upgrade | automatic pre-migration backup taken before the issue #210 `team_work_runs` table rebuild (§5.4) | it is a pre-migration snapshot; once the new database is confirmed healthy it may be deleted |
+| The main container runs a plugin process (`python3 -m notify`) I did not start by hand | the plugin is enabled in `plugins/enabled.json`; the one-shot plugins loader (`python3 -m mw.plugins`) in `deploy/main_entry.sh` started it at container boot — there is no per-plugin watchdog (design.md §12.4) | this is expected, not a leak. The loader's decision lines (one `started`/`skip` per plugin) go to the container log (`docker logs`); the plugin process's own stdout/stderr append to `${MW_HOME}/logs/plugins/notify.log`. The notify business logs are `${MW_HOME}/logs/notify-plugin.log` (one record per notification) and `${MW_HOME}/logs/notify-plugin-runtime.log` (run log), each a `RotatingFileHandler` at 5 MiB with 3 backups (same dir as `console.log`/`reaper.log`, `plugins/notify/config.py::log_dir()`). A plugin that dies at process level is **not** auto-restarted — the traceback stays in its log and recovery means `docker restart`. The scan cursor is `${MW_HOME}/notify_state.json` — deleting it re-initialises the baseline to the current `MAX(id)` of the chat DB, which silently skips every message added in between (no replay of old messages either); treat it like state, not cache |
 
 ## 4.5 macOS/colima: the control socket on a virtiofs-shared data dir (issue #82)
 
@@ -900,6 +908,19 @@ and `data/share_workspace/ui_dist/` on every run and rewrites their
   than `ui/dist`'s without being rebuilt in the same commit (source drift —
   a source change whose tracked artifact was not rebuilt; a same-commit
   rebuild stays green).
+- Running the console against a **custom UI build** (`MW_CONSOLE_HTML`,
+  e.g. a bypass test instance): the override must be accompanied by a
+  same-named `.stamp.json` sidecar whose `build_md5` equals that build's
+  md5. The serve path resolves the stamp first (candidate chain
+  `$MW_CONSOLE_HTML.stamp.json` → `/share_workspace/ui_dist/.stamp.json`
+  → `mw/ui_dist/.stamp.json`) and then **silently drops every HTML
+  candidate whose md5 does not match the stamp** — without the sidecar,
+  the stamp falls back to the shared-workspace copy and the fresh
+  `MW_CONSOLE_HTML` build is dropped without any error: `/` keeps
+  serving the stale bundle. Observed 2026-12-10 (console-multi-parallel-3bugs
+  test card): the first bypass start served the old baseline build until
+  the sidecar stamp was written; after that, served = built = committed
+  md5 again.
 
 When in doubt, `./deploy/install.sh` is always safe (idempotent).
 
@@ -981,6 +1002,98 @@ The console process does not crash: the affected endpoints answer
 repaired. If hold/resume ever answers 409 or does nothing after an
 upgrade, or an endpoint answers `500 internal_error`, check the live
 DDL per the §4 troubleshooting rows.
+
+### 5.5 Team-work parallel runs (issue #272) — upgrade notes
+
+Issue #272 replaces the platform-wide single-run guarantee with a
+configurable parallel budget. The release touched both `mw/` and the
+tracked frontend (`ui/dist`), so the full path is: `git pull` +
+`./deploy/install.sh` + container restart (a restart alone would not
+refresh the deploy-time UI copy).
+
+- **Index migration is automatic and idempotent.** The first write
+  connection to an existing `ledger.db` runs the same store-init path
+  as the issue #210 migration: it drops the global unique index
+  `idx_team_work_one_active` and creates the per-workspace expression
+  unique index `idx_team_work_workspace_active`
+  (`COALESCE(project_workspace, '')` — NULL-workspace runs share one
+  "empty bucket", at most one at a time) under
+  `WHERE status='ACTIVE'`. Table data is untouched, re-running is a
+  no-op (content-gated on the live index set). Very old databases
+  without the `project_workspace` column keep the old global index as
+  a conservative fallback.
+- **New settings key `max_parallel_runs`** (int, valid range 1..8,
+  default 1). The default preserves the previous single-run semantics
+  exactly — a zero-config upgrade changes no behaviour. Saving a
+  non-integer or out-of-range value is rejected with 422; the key is
+  hot-reloaded (the console reads settings.json per request, the
+  schedule engine re-reads each tick), so changing it needs no
+  restart. After a code rollback the key remains as an orphan in
+  settings.json — harmless: `api_settings_get` only merges keys that
+  exist in `SETTINGS_DEFAULTS`.
+- **Rollback pre-check.** Rolling the code back to a pre-issue-#272
+  build re-creates the old global unique index. Before doing so make
+  sure at most one run is `ACTIVE` and no two runs sit in different
+  workspaces concurrently — otherwise the old index creation fails on
+  a uniqueness conflict (research report §4 risk 7,
+  `docs/research/ISSUE272-PARALLEL-RUNS.md` in the task workspace).
+  Live check before a rollback: `GET /api/tasks` — the
+  `team_work_actives` list must have length ≤ 1 (0 is safest):
+
+  ```bash
+  curl -s http://127.0.0.1:${CONSOLE_PORT:-8700}/api/tasks \
+    | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d.get('team_work_actives') or []))"
+  ```
+
+- **Structured 409 kinds.** A launch against a full slot set now
+  answers with a top-level `kind`: `parallel_limit` (global slots
+  full, accompanied by `current_count` / `max_parallel`) or
+  `workspace_busy` (that workspace already has an ACTIVE run,
+  accompanied by `workspace` / `conflicting_run_id`). Endpoint
+  contract note: launch / add_cards / dispatch always answer HTTP 200
+  and carry the error code in the response-body `code` field, while
+  hold/resume and schedule actions use real HTTP status codes —
+  consumers must read `body.code`, not only the HTTP status.
+- **Resume queue lifecycle (issue #244; documented per DOC-AUDIT DG-1).**
+  A resume that hits a full slot budget is **accepted as queued, not
+  rejected**: HTTP 200 with `queued:true`, the run stays `HOLD`, and the
+  queue intent is encoded in the `hold_reason` column prefix
+  `resume_queued|<epoch>|<actor>|<original reason>` (`mw/ledger.py:182`
+  constant; `mark_resume_queued` / `list_resume_queued_runs` /
+  `pop_due_resume_queued_run` at `mw/ledger.py:2449-2499`). Fulfilment
+  happens **only at the zero-ACTIVE gate**: the pop fast-gate returns
+  `None` while any run is `ACTIVE` (`mw/ledger.py:2496-2499`), so the
+  close endpoint's drain point is the primary trigger and the reaper's
+  15 s poll is the fallback (`mw/reaper.py:2308` `if not active_runs:`)
+  — a partially freed slot does **not** restore queued runs (the CR-9
+  conservative ruling). On fulfilment the run returns to `ACTIVE` and
+  its held inbox tasks go back to the queue head. Troubleshooting — if
+  you see "resume answered 200 but the run is still HOLD", that is
+  queue acceptance, not a failure:
+
+  ```bash
+  # which runs are waiting in the resume queue?
+  docker exec hermes_main sqlite3 /mw_data/ledger.db \
+    "SELECT run_id, hold_reason FROM team_work_runs WHERE status='HOLD' AND hold_reason LIKE 'resume_queued|%'"
+  # why is nothing draining? a drain fires only when zero runs are ACTIVE:
+  docker exec hermes_main sqlite3 /mw_data/ledger.db \
+    "SELECT COUNT(*) FROM team_work_runs WHERE status='ACTIVE'"
+  ```
+
+- **Slot observability keys `slots_used` / `slots_max` (documented per
+  DOC-AUDIT DG-2).** The schedule snapshot exposes both
+  (`mw/schedule.py:1083-1084`). `slots_max` = the `max_parallel_runs`
+  setting; `slots_used` = **max(ACTIVE-run count, inbox running-row
+  count)** — the larger of the two, **not** the sum: the same task
+  occupies the same slot in its inbox phase and in its run phase, so
+  adding them would double-count (`mw/schedule.py:965-982`).
+  Consequences: HOLD runs occupy no slot (Q2), and `slots_used` is
+  **not** necessarily equal to `count_active_runs()`. Read-only UI
+  display of used/max was deferred (CR-5, follow-up issue candidate);
+  the deferral is **superseded by console-multi-parallel-3bugs
+  FIX-3**: the ScheduleView top bar now shows a persistent slots
+  chip consuming `slots_used`/`slots_max`, and the `parallel_limit`
+  busy hint interpolates them; CR-5 is closed by that delivery.
 
 ---
 

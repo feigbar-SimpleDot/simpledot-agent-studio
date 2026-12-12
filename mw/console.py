@@ -31,6 +31,7 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import urllib.request
@@ -121,10 +122,13 @@ SETTINGS_DEFAULTS = {
     "asr_base_url": "",   # ASR 上游基址(OpenAI 兼容), 留空=回退 env MW_ASR_BASE_URL/内置默认
     "asr_model": "",      # ASR 模型名, 留空=回退 env MW_ASR_MODEL/内置默认
     "asr_key": "",        # ASR API key(上游无真实鉴权), 留空=回退 env MW_ASR_KEY/"none"
+    # issue#272-C3: 并行槽位上限 (Q1 默认=1, 零配置=现状串行语义)
+    "max_parallel_runs": 1,                  # 全局同时 ACTIVE 的 Team Work run 数上限 (int, ≥1 ≤8)
 }
 
 from .ledger import Ledger
 from .ledger import SessionAlreadyBoundError
+from .ledger import ParallelLimitError, WorkspaceBusyError
 from . import pixel_proxy
 from . import webui_proxy
 from . import todo as _todo
@@ -132,6 +136,10 @@ from . import todo as _todo
 # 只 import 转发, 不触碰 run 执行主体逻辑 (红线 R2)。
 from . import schedule as _schedule
 from . import audio_proxy as _audio  # issue #232: 语音转写代理 + 能力探测
+# PLUGIN-ARCH §4.5.1: 插件路径解析复用 loader 单一真源 (env MW_PLUGINS_DIR >
+# repo_root/plugins), console 不自建第二套路径逻辑。mw/plugins.py 仅 stdlib
+# import, 此处引入零风险; loader 本体零改动 (§4.5.1 职责分离)。
+from .plugins import plugins_root as _plugins_root
 
 
 def pixel_enabled() -> bool:
@@ -155,7 +163,20 @@ def api_gwconfig(host_header: str = "") -> dict:
 
 
 UPLOAD_DIR = os.environ.get("MW_UPLOAD_DIR", "/share_workspace/uploads")
-UPLOAD_MAX_BYTES = 20 * 1024 * 1024  # 20MB
+UPLOAD_MAX_BYTES = 200 * 1024 * 1024  # 200MB (docs/upload-200mb/PLAN.md §1.1)
+
+
+class UploadTooLarge(ValueError):
+    """附件超尺寸上限专用异常 (docs/upload-200mb/PLAN.md §3.1)。
+
+    仍是 ValueError 子类 (函数级契约不变, U2 的 pytest.raises(ValueError)
+    不破), 但路由层可单独映射为 413 + 机器可判别短码 (AC-12: 前端不再靠
+    文案子串判别超限)。
+    """
+
+    def __init__(self, max_bytes: int):
+        super().__init__(f"附件超过 {max_bytes // (1024 * 1024)}MB 上限")
+        self.max_bytes = max_bytes
 
 
 def api_upload(payload: dict) -> dict:
@@ -181,8 +202,13 @@ def api_upload(payload: dict) -> dict:
         raw = base64.b64decode(b64)
     except Exception:
         raise ValueError("附件 base64 解码失败")
+    # D6 早释 (docs/upload-200mb/PLAN.md §5): 解码成功后 base64 大字符串
+    # (data_url + split 副本 b64, 各 ~4/3×raw) 不再需要, 连同 payload 里的
+    # 引用一并释放 —— 写盘期稳态省 ~530MB/请求, 零语义变化。
+    del b64, data_url
+    payload["data"] = ""
     if len(raw) > UPLOAD_MAX_BYTES:
-        raise ValueError(f"附件超过 {UPLOAD_MAX_BYTES // (1024 * 1024)}MB 上限")
+        raise UploadTooLarge(UPLOAD_MAX_BYTES)
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._-") or "file"
     ts = _t.strftime("%Y%m%d_%H%M%S")
     target = Path(UPLOAD_DIR) / f"{ts}_{secrets.token_hex(3)}_{safe}"
@@ -214,12 +240,20 @@ ATTACH_IMG_FORMAT_MIME = {"PNG": "image/png", "JPEG": "image/jpeg",
 # 层级关系 (勿误读为可下调端点级阈值):
 #   本常量是 **最外层兜底闸** —— 拦「客户端声明了一个荒谬的 Content-Length」
 #   这一形态, 防止超大 body 在 json.loads 之前就被整体读进内存。
-#   端点级闸 (attachments/image 32MB :186 / fs upload 20MB / upload 20MB)
+#   端点级闸 (attachments/image 32MB :186 / fs upload 200MB / upload 200MB)
 #   阈值都 **低于** 本值 ⇒ 正常流量永远先撞端点级闸, 本闸不改变端点语义;
 #   本闸只在「端点级闸之前」这一层兜底 (超大 body 根本不进端点)。
 #   64MB 取值理由: 远高于任何合法 JSON 端点 body (实测最大 <1MB),
 #   又远低于「直接吃进内存」的不可接受量级。
+#   200MB 附件链例外 (docs/upload-200mb/PLAN.md §2): 上传两端点
+#   (/api/upload、/api/fs/upload) 由 UPLOAD_BODY_MAX_BYTES 专项接管, 本闸语义不变。
 POST_BODY_MAX_BYTES = 64 * 1024 * 1024             # do_POST 请求体预读上限 (64MB)
+
+# 200MB 附件专用 body 闸 (docs/upload-200mb/PLAN.md §2): base64(200MiB)
+# = 279,620,268B ≈ 266.67MiB, 272MiB 含 JSON 包装与余量。仅上传两端点
+# 适用; 其余端点兜底闸仍为 POST_BODY_MAX_BYTES (64MB), #166 语义不变。
+UPLOAD_BODY_MAX_BYTES = 272 * 1024 * 1024
+UPLOAD_BODY_PATHS = frozenset({"/api/upload", "/api/fs/upload"})
 
 
 def _attach_img_error(code: int, error: str, detail: str) -> dict:
@@ -497,6 +531,240 @@ def _clean_asr_base(v) -> str:
 # 无需 fcntl 跨进程锁 (TRIAGE §2.1 选型)。
 _SETTINGS_SAVE_LOCK = threading.Lock()
 
+# issue#272 FIX-CR / CR-2: run 创建临界区锁 — 模块级单例。
+# 原实现 (C2) 在 api_team_work_launch 函数内逐调用新建 threading.Lock(),
+# 并发请求各自拿各自的锁, 互斥形同虚设; 且 create_team_work_run 在
+# with 块外, check-then-insert 实际不原子。服务模型同 _SETTINGS_SAVE_LOCK
+# (ThreadingHTTPServer 同进程多线程) ⇒ 进程内单例锁即完备; 多进程部署
+# 仍需 SQLite BEGIN IMMEDIATE / 唯一索引兜底 (idx_team_work_workspace_active)。
+_RUN_CREATE_LOCK = threading.Lock()
+
+# PLUGIN-ARCH §4.5.3: plugin.json config 写回临界区锁 (mkstemp+os.replace 原子
+# 写回 + 锁内 fresh 读)。服务模型与 _SETTINGS_SAVE_LOCK 同论证:
+# ThreadingHTTPServer 同进程多线程 ⇒ 进程内单例锁即完备。
+_PLUGIN_CFG_LOCK = threading.Lock()
+
+# PLUGIN-ARCH §4.5.3 闸 1: 插件名白名单 — 复用 _WORKER_KEY_RE 纪律 (字符集)
+# + 显式排除 "."/".." (_RESERVED_WORKER_KEYS 同型), 防路径穿透。
+_PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_RESERVED_PLUGIN_NAMES = frozenset({".", ".."})
+
+
+def _plugin_dir(name: str):
+    """插件目录: plugins_root()/name; 目录不存在 ⇒ None (闸 2 语义)。"""
+    d = _plugins_root() / name
+    return d if d.is_dir() else None
+
+
+def _plugin_read_manifest(pdir) -> dict:
+    """锁外/锁内共用的 plugin.json fresh 读。坏/缺/name 不一致 ⇒ ValueError。"""
+    try:
+        doc = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError("插件不存在或配置不可读") from e
+    if not isinstance(doc, dict) or doc.get("name") != pdir.name:
+        raise ValueError("插件不存在或配置不可读")
+    return doc
+
+
+def api_plugins_get() -> dict:
+    """GET /api/plugins — 发现与只读投影 (PLUGIN-ARCH §4.5.2, 恒只读)。
+
+    发现规则 (伪码即规格, §4.5.2):
+    - plugins 目录缺失 ⇒ 空 plugins+skipped (需求点 6: 目录在不在都正常);
+    - enabled.json 缺失/坏/非数组 ⇒ 全部 enabled=false (与 loader §3.3 同口径,
+      不单独报错 — 减法: 不新增 manifest_status 字段);
+    - 每插件独立 try — 一个坏插件不拖垮整个列表, 异常吸收进 skipped{name, reason};
+    - 合理性口径 = 配置文件级 (doc 是对象 / name==目录名 / config 是对象或缺省),
+      不镜像 loader 的启动级检查 — 本节语义是「配置可调」, 不是「已启动」;
+    - 排序: 目录名字典序 (确定性)。
+    """
+    plugins_dir = _plugins_root()
+    plugins: list = []
+    skipped: list = []
+    if not plugins_dir.is_dir():
+        return {"plugins": plugins, "skipped": skipped,
+                "note": _t("console.note.plugins_get")}
+    try:
+        manifest = json.loads((plugins_dir / "enabled.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        manifest = []
+    if not isinstance(manifest, list):
+        manifest = []
+    for sub in sorted(plugins_dir.iterdir(), key=lambda p: p.name):
+        if not sub.is_dir():
+            continue
+        try:
+            try:
+                doc = json.loads((sub / "plugin.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                skipped.append({"name": sub.name, "reason": "plugin.json 缺失或不可读"})
+                continue
+            if not isinstance(doc, dict):
+                skipped.append({"name": sub.name, "reason": "plugin.json 不是对象"})
+                continue
+            if doc.get("name") != sub.name:
+                skipped.append({"name": sub.name, "reason": "name 与目录名不一致"})
+                continue
+            cfg = doc.get("config", {})
+            if not isinstance(cfg, dict):
+                skipped.append({"name": sub.name, "reason": "config 不是对象"})
+                continue
+            plugins.append({"name": sub.name, "enabled": sub.name in manifest,
+                            "config": cfg})
+        except Exception:
+            # per-plugin 兜底: 任何未预期单插件异常都不拖垮整个列表 (§4.5.2)
+            skipped.append({"name": sub.name, "reason": "plugin.json 缺失或不可读"})
+    return {"plugins": plugins, "skipped": skipped,
+            "note": _t("console.note.plugins_get")}
+
+
+def api_plugins_save(name: str, payload: dict) -> dict:
+    """PUT /api/plugins/<name>/config — 写回与六闸校验 (§4.5.3)。
+
+    六闸顺序 (全 ValueError → do_PUT 既有 422 通道; 未知键闸在类型闸之前 —
+    与 issue#238 G4 顺序守护同纪律):
+      1 名字白名单 → 2 存在性 → 3 体形态 → 4 未知键 → 5 类型族 → 6 只读值。
+    写回协议: 锁内 fresh 读 → 过闸 4/5/6 (对 fresh config, 不对 GET 旧副本) →
+    仅合并 config 段 (name/depends/start 及未知顶层字段原样保留) →
+    mkstemp+os.replace 原子写回 (:558-583 api_settings_save 同型)。
+    平台零配置语义识别: 类型锚定当前文件值的 JSON 类型族, 值域钳制归插件自己
+    (§4.5 解耦红线)。
+    """
+    # 闸 1: 名字白名单 (路径穿透防护; _WORKER_KEY_RE 纪律 + 显式排除点)
+    if not isinstance(name, str) or not _PLUGIN_NAME_RE.match(name) \
+            or name in _RESERVED_PLUGIN_NAMES:
+        raise ValueError("插件名非法")
+    # 闸 3 前置形态: payload 必须对象且 config 段存在且为对象
+    if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
+        raise ValueError("config 必须是对象")
+    submitted = payload["config"]
+    with _PLUGIN_CFG_LOCK:  # 读-改-写整段临界区 (§4.5.3)
+        pdir = _plugin_dir(name)
+        if pdir is None:
+            raise ValueError("插件不存在或配置不可读")
+        doc = _plugin_read_manifest(pdir)          # fresh 读 (锁内)
+        cfg = doc.get("config")
+        if not isinstance(cfg, dict):
+            raise ValueError("插件不存在或配置不可读")
+        # 闸 4: 未知键 — 白名单 = 当前文件 config 段既有键 (不支持经 UI 新增键)
+        unknown = sorted(set(submitted) - set(cfg))
+        if unknown:
+            raise ValueError(f"未知配置项: {unknown}")
+        # 闸 5 类型族 + 闸 6 只读值 (期望类型锚定当前文件值的 JSON 类型)
+        for k, v in submitted.items():
+            cur = cfg[k]
+            if isinstance(cur, bool):
+                if not isinstance(v, bool):
+                    raise ValueError(f"{k} 必须是布尔值")
+            elif isinstance(cur, int):
+                # int 键仅收 int (非 bool — bool 是 int 子类, 显式排除,
+                # :554 isinstance(v, bool) 排除先例同纪律)
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"{k} 必须是整数")
+            elif isinstance(cur, float):
+                # float 键加宽合法: 收 int 或 float (非 bool), int coerce 为
+                # float 落盘 ⇒ 文件类型稳定 (0.6 键收 1 ⇒ 存 1.0)
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError(f"{k} 必须是数字")
+                submitted[k] = float(v)
+            elif isinstance(cur, str):
+                if not isinstance(v, str):
+                    raise ValueError(f"{k} 必须是字符串")
+            else:
+                # 闸 6: object/array/null 复合值只读 (后端同拒 = 纵深防御)
+                raise ValueError(f"{k} 为复合值, 只读")
+        doc["config"].update(submitted)
+        # 原子写回: mkstemp 唯一名 (同目录) + os.replace 发布 (api_settings_save 同型)
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=str(pdir), prefix="plugin.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(doc, ensure_ascii=False, indent=2))
+            os.replace(tmp, pdir / "plugin.json")
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return {"ok": True, "plugin": name, "config": doc["config"]}
+
+
+def api_plugins_set_enabled(name: str, payload: dict) -> dict:
+    """PUT /api/plugins/<name>/enabled — 启用/禁用写通道 (PLUGIN-UI s3 §3)。
+
+    闸序 (ARCH-PLUGIN-UI §3.2, 全 ValueError → do_PUT 既有 422 通道):
+      1 名字白名单 (_PLUGIN_NAME_RE + _RESERVED_PLUGIN_NAMES, 复用 §4.5.3 闸 1)
+      2 体形态 (payload 是 dict 且 enabled 是**严格布尔** — int 1/0、"true"、
+        null、缺失全拒; bool 是 int 子类, isinstance(v, bool) 单独判)
+      3 存在性+合理性 (锁内 fresh: 目录在 + plugin.json 可读, 与 GET 投影
+        同口径; 垃圾目录不上清单)
+    写回协议 (§3.2 伪码即规格):
+      - _PLUGIN_CFG_LOCK 临界区内 fresh 读 enabled.json (与 config 写回共锁,
+        插件写面单一临界区); 坏/缺/非数组 ⇒ 视同 [] 重建 (E2, 与 loader/GET
+        同口径); 非字符串项过滤; 重复项去重保序 (顺序 = 启动顺序语义)。
+      - 启用 = 追加队尾 (已启用 no-op, 幂等 W1); 禁用 = 移除全部 occurrences。
+      - mkstemp(同目录)+os.replace 原子发布 (api_plugins_save :677-687 同型);
+        失败 unlink tmp 后上抛 ⇒ 外层 500 internal_error (不回显)。
+    W5: 全程只写 enabled.json, plugin.json 零触碰 ⇒ 禁用不丢已保存配置。
+    W3: 成功响应携带写后全量投影 (api_plugins_get() 再投影) ⇒ UI 零二次 GET。
+    依赖顺序: 平台不解释 depends (零语义识别红线) — 启用=追加队尾; 依赖未启用
+    时 loader 下次启动跳过并留痕 (既有降级)。
+    """
+    # 闸 1: 名字白名单 (路径穿透防护; §4.5.3 闸 1 同款)
+    if not isinstance(name, str) or not _PLUGIN_NAME_RE.match(name) \
+            or name in _RESERVED_PLUGIN_NAMES:
+        raise ValueError(_t("console.err.plugin_name_invalid"))
+    # 闸 2: 体形态 — enabled 必须严格布尔 (isinstance(v, bool); int 1/0、
+    # "true"、None 全拒 — bool 是 int 子类, 不先判 bool 会漏放 1/0)
+    if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        raise ValueError(_t("console.err.plugin_enabled_bool"))
+    target = payload["enabled"]
+    with _PLUGIN_CFG_LOCK:  # 读-改-写整段临界区 (与 config 写回共锁, §3.2)
+        # 闸 3: 存在性 + 合理性 (锁内 fresh, 与 GET 投影同口径)
+        pdir = _plugin_dir(name)
+        if pdir is None:
+            raise ValueError(_t("console.err.plugin_unreadable"))
+        try:
+            _plugin_read_manifest(pdir)
+        except ValueError:
+            raise ValueError(_t("console.err.plugin_unreadable")) from None
+        plugins_dir = _plugins_root()
+        # E2 重建语义: 坏/缺/非数组 ⇒ [] (与 loader §3.3 / GET 投影同口径)
+        try:
+            manifest = json.loads(
+                (plugins_dir / "enabled.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = []
+        if not isinstance(manifest, list):
+            manifest = []
+        names = [n for n in manifest if isinstance(n, str)]  # 只留字符串项
+        seen, ordered = set(), []
+        for n in names:  # 去重保序 (顺序 = 启动顺序语义不变)
+            if n not in seen:
+                seen.add(n)
+                ordered.append(n)
+        if target:
+            if name not in seen:
+                ordered.append(name)  # 追加队尾; 已启用 ⇒ no-op (幂等 W1)
+        else:
+            ordered = [n for n in ordered if n != name]  # 移除全部 occurrences
+        # 原子写回: mkstemp 唯一名 (同目录) + os.replace 发布
+        # (api_plugins_save :677-687 协议同款)
+        fd, tmp = tempfile.mkstemp(dir=str(plugins_dir), prefix="enabled.",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(ordered, ensure_ascii=False, indent=2))
+            os.replace(tmp, plugins_dir / "enabled.json")
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise  # ⇒ 外层 500 internal_error (不回显)
+        proj = api_plugins_get()  # 写后再投影 (W3; 响应 = 盘上真相)
+        return {"ok": True, "name": name, "enabled": bool(target),
+                "plugins": proj["plugins"], "skipped": proj["skipped"],
+                "note": proj["note"]}
+
 
 def api_settings_save(payload: dict) -> dict:
     if not isinstance(payload, dict):
@@ -511,6 +779,13 @@ def api_settings_save(payload: dict) -> dict:
     for k, v in payload.items():
         if isinstance(SETTINGS_DEFAULTS[k], str) and not isinstance(v, str):
             raise ValueError(f"{k} 必须是字符串")
+    # issue#272-C3: max_parallel_runs 显式 int 校验 (≥1 且 ≤8 硬顶)
+    if "max_parallel_runs" in payload:
+        v = payload["max_parallel_runs"]
+        if not isinstance(v, int) or isinstance(v, bool):
+            raise ValueError("max_parallel_runs 必须是整数")
+        if v < 1 or v > 8:
+            raise ValueError("max_parallel_runs 必须在 1..8 范围内")
     with _SETTINGS_SAVE_LOCK:  # issue #237: 读→merge→写 tmp→replace 整段临界区
         cur = dict(SETTINGS_DEFAULTS)
         try:
@@ -956,6 +1231,29 @@ def _reconcile_archived_orphans(led) -> list:
         return []
 
 
+def _mark_card_working(task_id: str, via: str) -> None:
+    """issue #243: launch/advance 占槽+dispatch 成功后把 harvest_status 写 WORKING。
+
+    状态机早有 PENDING→WORKING 迁移边与 actor 白名单
+    (mw/ledger.py _ACTOR_POLICY: ("PENDING","WORKING"): {"harvest",
+    "main_correct"}), 但全仓无写入点 → 执行期 current_card_harvest_status
+    恒 PENDING。本函数补写入点 (actor="harvest")。dispatch 内部 put_contract
+    已把契约重置为 PENDING, 故必须在 dispatch 成功返回后调用。
+    失败 try/except 吞并留痕 (与 relay/emit 同纪律), 绝不阻断主流程。
+    """
+    try:
+        led = Ledger(LEDGER_DB)
+        try:
+            led.update_worker_state(task_id, "WORKING", actor="harvest",
+                                    reason=f"issue #243: {via} dispatch 成功即接手")
+        finally:
+            led.close()
+    except Exception:
+        logging.getLogger("mw.console").warning(
+            "#243 WORKING 写入失败 task_id=%s via=%s (best-effort, 不阻断主流程)",
+            task_id, via, exc_info=True)
+
+
 def api_team_work_launch(payload: dict) -> dict:
     """Team Work 启动器 (1A 边界, 2026-10-03 减法重构 + T2 顶层对象化)。
 
@@ -1065,55 +1363,86 @@ def api_team_work_launch(payload: dict) -> dict:
     import uuid as _uuid
     led = Ledger(LEDGER_DB)
     try:
-        # 应用层守卫 1: 已有 ACTIVE run → 409 拒
-        # 应用层守卫 2: ledger 里还有孤儿 PENDING 卡(team_work_run_id
-        # IS NULL)→ 409 拒。这些卡要么是前一轮 launch 半途崩了,要么
-        # 是人工遗留,直接开新 run 会同时派同 task 制造混乱。
-        # 操作员走 /api/team-work/<run_id>/close 关闭活跃 run 后,
-        # 还要手工清孤儿(目前没有批量清端点 — 故意保留,免误删)。
-        # issue #106: 先做一次「kanban 已归档」联动对账 —— 直建直归档的
-        # 测试卡 (main `hermes kanban archive`, 不经 mw) 契约行滞留
-        # PENDING, 正是本护栏最常见的假阳性阻塞源; 对账后仍留下的
-        # 才是真孤儿, 继续拦。
-        _reconcile_archived_orphans(led)
-        blockers = []
-        existing = led.get_active_team_work()
-        if existing:
-            blockers.append({
-                "kind": "active_team_work",
-                "run_id": existing["run_id"],
-                "initial_task": existing["initial_task"],
-                "current_card_id": existing["current_card_id"],
-                "card_count": existing["card_count"],
-                "created_at": existing["created_at"],
-            })
-        orphans = led.list_pending_orphan_cards(limit=50)
-        if orphans:
-            blockers.append({
-                "kind": "orphan_pending_cards",
-                "count": len(orphans),
-                "in_more": False,  # 50 已封顶,真实数可能更大;UI 提示让操作员去看
-                "sample": [{"task_id": o["task_id"],
-                            "updated_at": o["updated_at"]}
-                           for o in orphans[:10]],
-            })
-        if blockers:
-            led.close()
-            return {"error": "ledger 还有未结束任务, 禁止创建新 Team Work",
-                    "code": 409,
-                    "blockers": blockers,
-                    "hint": ("先关闭 ACTIVE Team Work (POST "
-                             "/api/team-work/<run_id>/close); 孤儿 "
-                             "PENDING 卡目前需手工清理 (delete from "
-                             "harvest_contracts where harvest_status="
-                             "'PENDING' and team_work_run_id is null)"
-                             "或完成它们后才会消失")}
-        # 生成 run_id 并建行 — run_id 永不从 manifest 派生 (T1 决策)
-        run_id = _uuid.uuid4().hex[:16]
-        led.create_team_work_run(
-            run_id, session_id, initial_task,
-            project_workspace=payload.get("project_workspace"))
+        # issue#272 FIX-CR / CR-2: 锁必须是模块级单例 (原实现在函数内
+        # 逐调用新建 threading.Lock() — 并发请求间零互斥, 形同虚设)。
+        # run_id 生成 + create_team_work_run 也移入 with 块内 —
+        # check-then-insert 全程原子 (原实现 create 在锁外, 注释谎称
+        # "inside the lock")。
+        with _RUN_CREATE_LOCK:
+            # issue#272 FIX-D1: 守卫1槽位化 — 不再无条件检查 active_team_work
+            # 改用 count_active_runs() vs max_parallel_runs 判定满槽
+            # 同workspace冲突下沉到 create_team_work_run 的 WorkspaceBusyError (C1三重护栏)
+            # 应用层守卫 2: ledger 里还有孤儿 PENDING 卡(team_work_run_id
+            # IS NULL)→ 409 拒。这些卡要么是前一轮 launch 半途崩了,要么
+            # 是人工遗留,直接开新 run 会同时派同 task 制造混乱。
+            # 操作员走 /api/team-work/<run_id>/close 关闭活跃 run 后,
+            # 还要手工清孤儿(目前没有批量清端点 — 故意保留,免误删)。
+            # issue #106: 先做一次「kanban 已归档」联动对账 —— 直建直归档的
+            # 测试卡 (main `hermes kanban archive`, 不经 mw) 契约行滞留
+            # PENDING, 正是本护栏最常见的假阳性阻塞源; 对账后仍留下的
+            # 才是真孤儿, 继续拦。
+            _reconcile_archived_orphans(led)
+            blockers = []
+            # FIX-D1: 删除守卫1的 active_team_work 检查 (L1155-1164)
+            # 原因: 无条件拦截导致并行 launch 不可达, 结构化 409 死代码
+            # 改为: create_team_work_run 内部抛出 ParallelLimitError/WorkspaceBusyError
+            # 由 except 块映射为结构化 409 (kind=parallel_limit/workspace_busy)
+            # orphans 检查保留 (守卫2: 孤儿 PENDING 卡全局拦截)
+            orphans = led.list_pending_orphan_cards(limit=50)
+            if orphans:
+                blockers.append({
+                    "kind": "orphan_pending_cards",
+                    "count": len(orphans),
+                    "in_more": False,  # 50 已封顶,真实数可能更大;UI 提示让操作员去看
+                    "sample": [{"task_id": o["task_id"],
+                                "updated_at": o["updated_at"]}
+                               for o in orphans[:10]],
+                })
+            if blockers:
+                led.close()
+                return {"error": "ledger 还有未结束任务, 禁止创建新 Team Work",
+                        "code": 409,
+                        "blockers": blockers,
+                        "hint": ("先关闭 ACTIVE Team Work (POST "
+                                 "/api/team-work/<run_id>/close); 孤儿 "
+                                 "PENDING 卡目前需手工清理 (delete from "
+                                 "harvest_contracts where harvest_status="
+                                 "'PENDING' and team_work_run_id is null)"
+                                 "或完成它们后才会消失")}
+            # issue#272 FIX-CR / CR-2: run_id 生成 + create 移入锁内 —
+            # check-then-insert 全程原子 (原实现在 with 块外, 竞态窗口)。
+            run_id = _uuid.uuid4().hex[:16]
+            led.create_team_work_run(
+                run_id, session_id, initial_task,
+                project_workspace=payload.get("project_workspace"))
     except Exception as e:
+        # issue#272 C2: handle parallel_limit and workspace_busy with structured 409
+        if isinstance(e, ParallelLimitError):
+            try:
+                led.close()
+            except Exception:
+                pass
+            return {
+                "error": str(e),
+                "code": 409,
+                "kind": "parallel_limit",
+                "current_count": e.current_count,
+                "max_parallel": e.max_parallel,
+                "hint": "全局并行槽位已满, 请等待其他 run 完成或 close 后再试",
+            }
+        if isinstance(e, WorkspaceBusyError):
+            try:
+                led.close()
+            except Exception:
+                pass
+            return {
+                "error": str(e),
+                "code": 409,
+                "kind": "workspace_busy",
+                "workspace": e.workspace,
+                "conflicting_run_id": e.conflicting_run_id,
+                "hint": "同 workspace 已有 ACTIVE run, 请先 close 或等待其完成",
+            }
         # DB partial UNIQUE INDEX 兜底 race: 两个并发都过 app guard 时,
         # 第二个被 SQLite 拒绝 → 409
         try:
@@ -1204,6 +1533,18 @@ def api_team_work_launch(payload: dict) -> dict:
     led.set_team_work_current_card(run_id, first["task_id"])
     led.close()
 
+    # issue #242 R-1.2: launch 补建行 —— run 若无 inbox 行 (不经收件箱队列
+    # 直接 launch 的链), 补建一行 status='running' 且 run_id 回填; 已有行
+    # (队列发起) 只回填 run_id。best-effort: 失败仅告警不阻断 launch
+    # (reaper 孤儿卡对账兜底, R-1.5)。
+    try:
+        _schedule.ScheduleStore().ensure_run_row(run_id, session_id,
+                                                 initial_task)
+    except Exception:
+        logging.getLogger("mw.console").warning(
+            "#242 launch inbox run 行补建失败 run_id=%s (best-effort)",
+            run_id, exc_info=True)
+
     # 只派第一张 (严格串行)。后续卡由 main 在 complete 当前卡后调
     # /api/team-work/<run_id>/advance 推进。
     dispatch_body = {
@@ -1239,6 +1580,9 @@ def api_team_work_launch(payload: dict) -> dict:
         return {**r, "code": r.get("code", 500),
                 "run_id": run_id,
                 "note": _t("console.note.first_dispatch_failed")}
+
+    # issue #243: 首卡 dispatch 成功 = 已被接手, harvest_status 写 WORKING
+    _mark_card_working(first["task_id"], "launch")
 
     return {
         "ok": True,
@@ -1408,7 +1752,11 @@ def api_team_work_advance(run_id: str, payload: dict) -> dict:
     pw = payload.get("project_workspace") or run.get("project_workspace")
     if pw:
         dispatch_body["project_workspace"] = pw
-    return api_dispatch(dispatch_body)
+    r = api_dispatch(dispatch_body)
+    if r.get("ok") or r.get("accepted"):
+        # issue #243: 占槽+dispatch 成功 = 卡已被接手, harvest_status 写 WORKING
+        _mark_card_working(task_id, "advance")
+    return r
 
 
 def api_team_work_add_cards(run_id: str, payload: dict) -> dict:
@@ -1595,6 +1943,15 @@ def api_team_work_close(run_id: str, payload: dict) -> dict:
     except Exception:
         pass  # 事件失败不阻断响应
 
+    # 5) issue #244: close/abort 收口点 = ACTIVE 空位释放的第一时间, 立即
+    # 兑现最早的「resume 排队」HOLD run (reaper 轮询兜底)。失败不阻断
+    # close 响应 (close 主语义已落库; 漏掉的排队 run 由 reaper 下轮补)。
+    resume_drain = None
+    try:
+        resume_drain = drain_resume_queue(actor=f"close:{operator}")
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "run_id": run_id,
@@ -1603,6 +1960,7 @@ def api_team_work_close(run_id: str, payload: dict) -> dict:
         "operator": operator,
         "archived_cards": archived,
         "killed_spawn_bg": killed,
+        "resume_drain": resume_drain,
         "note": (f"{_t('console.note.close_done') if final_status == 'CLOSED' else _t('console.note.close_aborted')}"
                 f"team work {run_id}"),
     }
@@ -1711,15 +2069,21 @@ def api_team_work_hold(run_id: str, payload: dict) -> dict:
 def api_team_work_hold_resume(run_id: str, payload: dict) -> dict:
     """issue #210: 恢复一条 HOLD run (HOLD→ACTIVE)。
 
-    语义 (PLAN-U §1.2/§1.3):
-      - 条件 UPDATE HOLD→ACTIVE; 期间已存在别的 ACTIVE run ⇒ 撞 partial
-        UNIQUE INDEX idx_team_work_one_active ⇒ 409「已有执行中的 run,
-        请等待或先处理」(DB 层天然兜底, 无 TOCTOU);
+    语义 (PLAN-U §1.2/§1.3 + issue #244 排队化改判 + issue#272 FIX-CR/CR-1):
+      - 条件 UPDATE HOLD→ACTIVE 内嵌**语句级原子计数护栏** —
+        `(SELECT COUNT(*) ... WHERE status='ACTIVE') < ?` (N 从 settings
+        .max_parallel_runs 读)。超限 ⇒ 0 行 ⇒ **issue #244 起不再 409
+        拒绝**, 改为受理并登记「resume 排队」意图 (hold_reason 前缀标记,
+        run 保持 HOLD); 当前 ACTIVE run 结束 (close 收口点 + reaper 轮询
+        双保险) 后自动恢复, 复用 resume_held_tasks_for_run 队顶语义;
+      - 同 workspace 互斥仍由表达式唯一索引 idx_team_work_workspace_active
+        兜底 (C1 已 DROP 旧全局索引 idx_team_work_one_active) — 撞索引
+        ⇒ IntegrityError ⇒ 同样转 #244 排队受理;
       - 已 ACTIVE ⇒ 幂等成功; 终态 (CLOSED/ABORTED/ARCHIVED) ⇒ 409;
       - schedule 联动: 名下 hold 的 inbox 任务回 pending 且 added_at 置
         min(当前 pending)-1 ⇒ 回到待执行队列顶部按顺序执行;
       - 用户经 run 的 main 对话框要求恢复 = main 调本端点 (§1.2.2)。
-    emit 'team_work.resumed' 事件。
+    emit 'team_work.resumed' / 'team_work.resume_queued' 事件。
 
     payload: {"actor"/"operator": str}
     """
@@ -1743,10 +2107,64 @@ def api_team_work_hold_resume(run_id: str, payload: dict) -> dict:
         try:
             wrote = led.resume_team_work(run_id, actor=actor)
         except sqlite3.IntegrityError:
-            # partial UNIQUE INDEX 兜底: hold 期间已有新 ACTIVE run
-            return {"error": "已有执行中的 run, 请等待或先处理",
-                    "code": 409, "ok": False}
+            # issue #244: hold 期间已有新 ACTIVE run ⇒ 受理并登记排队意图
+            # (不再 409 拒绝)。run 保持 HOLD + hold_reason 前缀标记, 由
+            # close 收口点 / reaper 轮询在当前 ACTIVE run 结束后自动恢复。
+            mark = led.mark_resume_queued(run_id, actor=actor)
+            if mark is None:
+                return {"error": f"team work {run_id} 状态已并发变更, "
+                                 "resume 排队未生效",
+                        "code": 409, "ok": False}
+            queued = mark == "queued"
+            try:
+                led_emit = Ledger(LEDGER_DB)
+                led_emit.emit_event("team_work.resume_queued", "", {
+                    "run_id": run_id, "actor": actor,
+                })
+                led_emit.close()
+            except Exception:
+                pass  # 事件失败不阻断响应 (与 resumed/held 同纪律)
+            return {
+                "ok": True, "run_id": run_id, "status": "HOLD",
+                "queued": queued, "was_already": not queued, "actor": actor,
+                "note": ("已登记恢复排队: 已有执行中的 run, 其结束后本 run "
+                         "自动恢复并回到待执行队列顶部"
+                         if queued else
+                         f"team work {run_id} 已在恢复排队中 (幂等)"),
+            }
         if not wrote:
+            # issue#272 FIX-CR / CR-1: 0 行有两种成因 —
+            #   (a) 全局槽位已满 (语句级原子计数护栏拦下) ⇒ 必须保持
+            #       #244 排队受理语义 (run 保持 HOLD, 不许 409);
+            #   (b) 并发下状态已被他人变更 (close/archive/他人 resume) ⇒
+            #       真 409。
+            # 判别: run 仍 HOLD ⇒ 是 (a) 槽位满 (状态没变, 只是护栏拒绝);
+            # run 非 HOLD ⇒ 是 (b) 并发变更。
+            run_after = led.get_team_work(run_id)
+            if run_after and run_after["status"] == "HOLD":
+                # 槽位满 ⇒ 转 #244 排队受理 (与 IntegrityError 路径同语义)
+                mark = led.mark_resume_queued(run_id, actor=actor)
+                if mark is None:
+                    return {"error": f"team work {run_id} 状态已并发变更, "
+                                     "resume 排队未生效",
+                            "code": 409, "ok": False}
+                queued = mark == "queued"
+                try:
+                    led_emit = Ledger(LEDGER_DB)
+                    led_emit.emit_event("team_work.resume_queued", "", {
+                        "run_id": run_id, "actor": actor,
+                    })
+                    led_emit.close()
+                except Exception:
+                    pass  # 事件失败不阻断响应 (与 resumed/held 同纪律)
+                return {
+                    "ok": True, "run_id": run_id, "status": "HOLD",
+                    "queued": queued, "was_already": not queued, "actor": actor,
+                    "note": ("已登记恢复排队: 已有执行中的 run, 其结束后本 run "
+                             "自动恢复并回到待执行队列顶部"
+                             if queued else
+                             f"team work {run_id} 已在恢复排队中 (幂等)"),
+                }
             return {"error": f"team work {run_id} 状态已并发变更, resume 未生效",
                     "code": 409, "ok": False}
     finally:
@@ -1776,6 +2194,30 @@ def api_team_work_hold_resume(run_id: str, payload: dict) -> dict:
                  + (f", {len(resumed_tasks)} 个排期任务回到待执行队列顶部"
                     if resumed_tasks else "")),
     }
+
+
+def drain_resume_queue(actor: str = "system") -> dict | None:
+    """issue #244: ACTIVE 空位释放后自动兑现最早的「resume 排队」HOLD run。
+
+    双保险仲裁点 (定稿):
+      - 主触发: api_team_work_close 收口点 (close/abort 落终态后立即 drain,
+        用户视角「关掉当前 run 的同一瞬间排队 run 就活了」);
+      - 兜底: reaper reap_once 轮询 (mw/reaper.py _drain_resume_queued,
+        覆盖 close 进程崩溃 / drain 调用丢失 / 历史存量排队 run)。
+    一次只兑现一个 (唯一 ACTIVE 约束下也只能一个); 多个排队 run 在后续
+    close/轮询逐个兑现。竞态安全: pop 判据是快速路径, 真正裁决在
+    resume_team_work 条件 UPDATE + partial UNIQUE INDEX, 输家 0 行无害。
+
+    返回 resume 端点响应 dict; None ⇒ 无可兑现 (仍有 ACTIVE / 队列空)。
+    """
+    led = Ledger(LEDGER_DB)
+    try:
+        run_id = led.pop_due_resume_queued_run()
+    finally:
+        led.close()
+    if not run_id:
+        return None
+    return api_team_work_hold_resume(run_id, {"actor": actor})
 
 
 def _parse_wr(blob) -> dict | None:
@@ -2941,43 +3383,59 @@ def _api_tasks_active() -> dict:
     led_obj = Ledger(LEDGER_DB)
     active_info = None
     try:
+        # issue#272-C7r 决策点①: 轻量端点扩容回全列表 — 删除原 inline 单 run 构建
+        # (dead code: 其结果被 actives[0] 覆盖, 且产生重复 harvest_contracts 查询
+        # 破坏 #178 AC-178-4「不新增查询」守护)。_build_team_work_actives 一次性
+        # 构建所有 active, team_work_active 单键保留 = actives[0] 或 null。
+        actives = _build_team_work_actives(led_obj)
+        active_info = actives[0] if actives else None
+    finally:
         try:
-            active_run = led_obj.get_active_team_work()
+            led_obj.close()
         except Exception:
-            active_run = None
-        if active_run:
+            pass
+    return {"generated_at": time.time(),
+            "team_work_active": active_info,
+            "team_work_active_count": len(actives),
+            "team_work_actives": actives}
+
+
+def _build_team_work_actives(led_obj: 'Ledger') -> list:
+    """issue#272 C7: Build team_work_actives list from all ACTIVE runs.
+    
+    Returns a list of dicts, each containing the same fields as team_work_active.
+    For backward compatibility, the old single-key team_work_active should be set to
+    the first element (or None if empty).
+    """
+    actives = []
+    try:
+        active_runs = led_obj.get_active_team_runs()
+        for run in active_runs:
             active_info = {
-                "run_id": active_run["run_id"],
-                "initiator_session": active_run["initiator_session"],
-                "initial_task": active_run["initial_task"],
-                # dashboard-ui-20261105 R3: 只增派生键 (两端点键集逐字一致)
-                "display_title": derive_run_title(active_run["initial_task"]),
-                "project_workspace": active_run["project_workspace"],
-                "current_card_id": active_run["current_card_id"],
-                "card_count": active_run["card_count"],
-                "created_at": active_run["created_at"],
-                "status": active_run["status"],
+                "run_id": run["run_id"],
+                "initiator_session": run["initiator_session"],
+                "initial_task": run["initial_task"],
+                "display_title": derive_run_title(run["initial_task"]),
+                "project_workspace": run["project_workspace"],
+                "current_card_id": run["current_card_id"],
+                "card_count": run["card_count"],
+                "created_at": run["created_at"],
+                "status": run["status"],
             }
-            # issue #141: run 级派生态 (state / holder_state) —— 补两个键,
-            # 供前端 runExtraBadge 分支消费 (HANDOFF / WAITING_ACTIVE /
-            # ACTIVE_BLOCKED / CLOSED + WAITING_SUB 单列一态)。
-            # 无条件赋值 + 缺省 None: 派生失败 fail-open, 键集仍与全量端点
-            # 逐字一致 (#178 键集守护 + AC-141-4)。
+            # Add derived state fields (fail-open)
             _run_state, _holder_state = None, None
             try:
-                _overview = led_obj.derive_run_overview(active_run["run_id"])
+                _overview = led_obj.derive_run_overview(run["run_id"])
                 _run_state = _overview.get("state")
                 _holder_state = _overview.get("holder_state")
             except Exception:
-                pass  # fail-open: 派生不可用 ⇒ 两键保持 None
+                pass
             active_info["state"] = _run_state
             active_info["holder_state"] = _holder_state
-            # 补当前卡的 assignee / session / workspace / title / status
-            cur_id = active_run["current_card_id"]
+            
+            # Add current card details
+            cur_id = run["current_card_id"]
             if cur_id:
-                # issue #190: 先无条件置缺省键, 再由下面的查询命中覆盖 ——
-                # 缺行时键仍在 (缺省 None/False), 与全量端点
-                # (cur_t/cur_sess/cur_hc 的 .get 缺省语义) 逐字对齐。
                 active_info["current_card_title"] = None
                 active_info["current_card_status"] = None
                 active_info["current_card_assignee"] = None
@@ -2985,24 +3443,22 @@ def _api_tasks_active() -> dict:
                 active_info["current_card_workspace"] = None
                 active_info["current_card_harvest_status"] = None
                 active_info["current_card_delivery_failed"] = False
-                # issue #235: 当前卡开工时刻 + 最近一次输出 (result 字段,
-                # 进行中常为空) —— dashboard 工作中卡「持续时间/最近输出」
-                # 两行的数据源。同一无条件缺省纪律 (缺省 None), 与全量端点
-                # (cur_t.get 缺省语义) 键集逐字一致 (#178 键集守护)。
                 active_info["current_card_started_at"] = None
                 active_info["current_card_result"] = None
+                
+                # Query kanban for card details
                 for r in _ro_query(KANBAN_DB,
                                    "SELECT title,status,assignee,started_at,"
-                                   "result FROM tasks "
-                                   "WHERE id=?", (cur_id,)):
+                                   "result FROM tasks WHERE id=?", (cur_id,)):
                     active_info["current_card_title"] = r.get("title")
                     active_info["current_card_status"] = r.get("status")
                     active_info["current_card_assignee"] = r.get("assignee")
                     active_info["current_card_started_at"] = r.get("started_at")
-                    # s7b P1: 服务端截断 (design.md §4.7), 与全量端点同函数
                     active_info["current_card_result"] = _truncate_card_result(
                         r.get("result"))
                     break
+                
+                # Query session info
                 for r in _ro_query(LEDGER_DB,
                                    "SELECT profile,session_id,workspace "
                                    "FROM task_sessions WHERE task_id=?",
@@ -3013,26 +3469,23 @@ def _api_tasks_active() -> dict:
                     active_info["current_card_session_id"] = r.get("session_id")
                     active_info["current_card_workspace"] = r.get("workspace")
                     break
+                
+                # Query harvest status
                 for r in _ro_query(LEDGER_DB,
                                    "SELECT harvest_status, notify_last_error "
                                    "FROM harvest_contracts WHERE task_id=?",
                                    (cur_id,)):
                     active_info["current_card_harvest_status"] = r.get(
                         "harvest_status")
-                    # issue #178: 投递失败投影上轻量轮询面 —— 扩展既有查询
-                    # 顺带取 notify_last_error (AC-178-4 红线: 不新增查询),
-                    # 判据与详情端点 :2519 / 全量列表 :2684 同一表达式。
                     active_info["current_card_delivery_failed"] = bool(
                         r.get("notify_last_error"))
                     break
-    finally:
-        try:
-            led_obj.close()
-        except Exception:
-            pass
-    return {"generated_at": time.time(),
-            "team_work_active": active_info,
-            "team_work_active_count": (1 if active_info else 0)}
+            
+            actives.append(active_info)
+    except Exception:
+        pass  # fail-open: return empty list on error
+    
+    return actives
 
 
 def api_tasks(fields: str = "") -> dict:
@@ -3189,6 +3642,12 @@ def api_tasks(fields: str = "") -> dict:
                 # 零新增查询); 判据与 :2519 / :2684 同一表达式。
                 active_info["current_card_delivery_failed"] = bool(
                     cur_hc.get("notify_last_error"))
+        # issue#272-C7r bug fix: actives_list 在 led_obj.close() **之前**构建 ——
+        # C7 原实现把 _build_team_work_actives(led_obj) 放在 finally 关闭之后,
+        # 真实 Ledger 连接已关 ⇒ get_active_team_runs() 抛 ProgrammingError ⇒
+        # fail-open 返回空列表 ⇒ 生产环境 team_work_actives 恒 [] / count 恒 0
+        # (测试因 Mock 不真关连接而漏检)。现上移到 close 之前, 同一打开连接。
+        actives_list = _build_team_work_actives(led_obj)
     finally:
         try:
             led_obj.close()
@@ -3197,7 +3656,8 @@ def api_tasks(fields: str = "") -> dict:
     return {"tasks": [_project_task_row(t) for t in tasks],
             "generated_at": time.time(),
             "team_work_active": active_info,
-            "team_work_active_count": (1 if active_info else 0)}
+            "team_work_active_count": len(actives_list),
+            "team_work_actives": actives_list}
 
 
 def _worker_entry(name: str) -> dict:
@@ -5486,6 +5946,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(500, {"error": "internal error"})
             if p == "/api/settings":
                 return self._send(200, api_settings_get())
+            # PLUGIN-ARCH §4.5.2: 插件发现与只读投影 (恒只读, 永不写盘)。
+            # 必须先于 /api/plugins/ 前缀语义歧义不存在 — 本路由精确匹配。
+            if p == "/api/plugins":
+                return self._send(200, api_plugins_get())
             if p == "/api/gwconfig":
                 return self._send(200, api_gwconfig(
                     self.headers.get("Host", "")))
@@ -5595,6 +6059,12 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 return self._send(200, api_team_work_state(m.group(1)))
             return self._send(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError) as e:
+            # issue #262: 客户端断开是常态 (前端轮询断连), 不是服务端故障 ——
+            # 单行 INFO 无栈; socket 已死, 不再 _send(500) 对死 socket 再抛。
+            logging.getLogger("mw.console").info(
+                "do_GET %s: client disconnected: %s", p, e)
+            return
         except Exception as e:
             # issue #193 (照抄 #176 do_POST 先例): 外层兜底不再回显 str(e) ——
             # 异常原文可能含绝对路径/栈信息, 回显即泄漏面。客户端只拿固定
@@ -5646,10 +6116,14 @@ class Handler(BaseHTTPRequestHandler):
             # 端点级闸 (attachments/image / fs upload) 阈值更低, 正常流量
             # 仍先撞端点级闸 ⇒ 本闸不改变任何端点语义 (见 POST_BODY_MAX_BYTES)。
             n = int(self.headers.get("Content-Length", 0))
-            if n > POST_BODY_MAX_BYTES:
+            # docs/upload-200mb/PLAN.md §2.3: 上传两端点走专项 body 闸
+            # (272MB), 其余端点兜底闸保持 64MB (#166 语义不变)。
+            _body_cap = (UPLOAD_BODY_MAX_BYTES if p in UPLOAD_BODY_PATHS
+                         else POST_BODY_MAX_BYTES)
+            if n > _body_cap:
                 logging.getLogger("mw.console").warning(
                     "issue #166: do_POST %s body 超限 n=%d > %d ⇒ 413",
-                    p, n, POST_BODY_MAX_BYTES)
+                    p, n, _body_cap)
                 return self._send(413, {"error": "payload_too_large"})
             payload = json.loads(self.rfile.read(n) or b"{}")
             if p == "/api/resume":
@@ -5787,10 +6261,22 @@ class Handler(BaseHTTPRequestHandler):
                 _code, _body = _audio.transcribe(payload)
                 return self._send(_code, _body)
             return self._send(404, {"error": "not found"})
+        except UploadTooLarge as e:
+            # docs/upload-200mb/PLAN.md §3.1: 超限结构化判别 (AC-12) —— 必须
+            # 排在 ValueError 分支之前 (UploadTooLarge 是 ValueError 子类,
+            # 顺序反了会被 422 分支吞掉)。
+            return self._send(413, {"error": "attachment_too_large",
+                                    "max_bytes": e.max_bytes})
         except ValueError as e:
             # 422 分支 **保留** str(e): 这是端点主动抛出的用户可读校验文案
             # (如 _clean_webui_url), 不是内部信息泄漏面。
             return self._send(422, {"error": str(e)})
+        except (BrokenPipeError, ConnectionResetError) as e:
+            # issue #262: 客户端断开是常态, 不是服务端故障 —— 单行 INFO 无栈;
+            # socket 已死, 不再 _send(500) 对死 socket 再抛。
+            logging.getLogger("mw.console").info(
+                "do_POST %s: client disconnected: %s", p, e)
+            return
         except Exception as e:
             # issue #176: 外层兜底不再回显 str(e) —— 异常原文可能含绝对路径 /
             # 栈信息 / 内部标识, 回显给客户端即泄漏面。客户端只拿固定文案,
@@ -5822,6 +6308,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, api_registry_save(payload))
             if p == "/api/settings":
                 return self._send(200, api_settings_save(payload))
+            # PLUGIN-ARCH §4.5.3: 插件 config 写回 (前缀解析, /api/workflows/ 先例)。
+            # 六闸全 ValueError → 下方既有 422 通道; os.replace 失败 (如挂载回归
+            # ro) ⇒ 外层 500 internal_error + 服务端日志 (不回显)。
+            if p.startswith("/api/plugins/") and p.endswith("/config"):
+                _pname = p[len("/api/plugins/"):-len("/config")]
+                return self._send(200, api_plugins_save(_pname, payload))
+            # PLUGIN-UI §3.2: 启用/禁用写通道 (前缀解析, /config 分支之后)。
+            # endswith("/enabled") 与 ("/config") 无前缀歧义; 闸失败走既有
+            # 422 通道, os.replace 失败 ⇒ 外层 500 internal_error (不回显)。
+            if p.startswith("/api/plugins/") and p.endswith("/enabled"):
+                _pname = p[len("/api/plugins/"):-len("/enabled")]
+                return self._send(200, api_plugins_set_enabled(_pname, payload))
             if p.startswith("/api/workflows/"):
                 return self._send(200, api_workflow_save(
                     p[len("/api/workflows/"):], payload))

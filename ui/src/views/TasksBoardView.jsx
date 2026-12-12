@@ -26,7 +26,7 @@ import { fmtDateTime } from '../i18n/fmt.ts'
 // 1.8w 圆头描边)。路径常量就近定义在本文件, 不扩共享图标表 (白名单约束);
 // Icon 组件默认 aria-hidden, 动作含义由按钮文字承载。
 const HOLD_GLYPH = 'M9 5v14M15 5v14' // pause 双竖条
-const RESUME_GLYPH = 'M8 5.14v13.72a1 1 0 001.5.86l11-6.86a1 1 0 000-1.72l-11-6.86a1 1 0 00-1.5.86z' // play 三角
+// #244: RESUME_GLYPH 已删 —— 看板 resume 按钮移除, 恢复入口移收件箱 hold 行。
 // [en] ts(x) — short-format timestamp, MM-DD HH:mm 24h in both locales
 //      (interaction-design §8.2). Kills the hardcoded 'zh-CN' that used
 //      to live here.
@@ -363,8 +363,8 @@ function runStatus(s, t) {
   if (s === 'CLOSED') return { label: t('tboard.run_status_closed'), cls: 'badge-green' }
   // #214-3 (UX-V §3.1 / OQ-V-3): HOLD run 可见性 —— badge-yellow「已挂起」,
   // 无 pulse (冻结态不闪烁)。列表归属不动: historyRuns 按 status!=='ACTIVE'
-  // 自然收纳 HOLD。resume 操作入口已由 Z 批 (#210) 补入 (走既有
-  // hold/resume 端点, 未发明新端点) —— 本行旧口径「不加 resume 操作入口」作废。
+  // 自然收纳 HOLD。#244 (用户改判): resume 操作入口已从看板 run 卡移到收件箱
+  // hold 分组行 (仍是既有 hold/resume 端点, 未发明新端点)。
   if (s === 'HOLD') return { label: t('tboard.run_status_hold'), cls: 'badge-yellow' }
   return { label: t('tboard.run_status_unknown'), cls: 'badge-slate' }
 }
@@ -620,7 +620,6 @@ function StepTimeline({ detail, currentId, busy, onReply, onCancel, onArchive, t
 // ── 历史任务卡片 (DESIGN §3.4) ──────────────────────────────────────
 function TaskCard({ run, detail, isOpen, loading, err, busy,
                    onToggle, onRetryDetail, onEndRun, onArchiveRun,
-                   holding, onResumeRun,
                    onReply, onCancel, onArchive, onShowTodo, t }) {
   const st = runStatus(run.status, t)
   const cards = (detail?.cards || []).filter((c) => !c.orphan)
@@ -675,14 +674,9 @@ function TaskCard({ run, detail, isOpen, loading, err, busy,
             {run.status === 'ACTIVE' ? (
               <button onClick={onEndRun} className="btn-danger btn-sm">{t('tboard.finish_task')}</button>
             ) : run.status === 'HOLD' ? (
-              <>
-                <button onClick={onResumeRun} disabled={holding}
-                        className="btn-accent btn-sm">
-                  <Icon d={RESUME_GLYPH} className="w-3.5 h-3.5" strokeWidth={2} />
-                  {holding ? t('tboard.resume_btn_busy') : t('tboard.resume_btn')}
-                </button>
-                <button onClick={onArchiveRun} className="btn-secondary btn-sm">{t('tboard.confirm_archive_ok')}</button>
-              </>
+              /* #244 (用户改判): 恢复入口移出看板 run 卡 → 收件箱 (ScheduleView)
+                 hold 分组行 (run 级 resume + 占用排队语义), 此处只留归档。 */
+              <button onClick={onArchiveRun} className="btn-secondary btn-sm">{t('tboard.confirm_archive_ok')}</button>
             ) : run.status !== 'ARCHIVED' ? (
               <button onClick={onArchiveRun} className="btn-secondary btn-sm">{t('tboard.confirm_archive_ok')}</button>
             ) : (
@@ -1460,19 +1454,21 @@ function SectionTitle({ index, children, accent, muted, danger }) {
 export default function TasksBoardView({ onChanged }) {
   const { t } = useTranslation()
   const [active, setActive] = useState(null)          // 顶层进行中任务 (/api/tasks)
+  // issue#272-C7r: 多 run 并行展示 — team_work_actives 列表 (轻量端点扩容后)
+  const [actives, setActives] = useState([])           // 全部进行中任务列表
   const [runs, setRuns] = useState(null)             // 全部任务列表 (null=未加载)
   const [expanded, setExpanded] = useState({})       // {run_id: bool}
   const [runDetail, setRunDetail] = useState({})     // {run_id: {team_work, cards}}
   const [loadingRun, setLoadingRun] = useState({})
   const [runErr, setRunErr] = useState({})
-  const [activeDetail, setActiveDetail] = useState(null)   // 当前任务详情(算进度/取问题)
-  const [activeDetailErr, setActiveDetailErr] = useState('')
   const [tasksErr, setTasksErr] = useState('')
   const [runsErr, setRunsErr] = useState('')
   const [showArchived, setShowArchived] = useState(false)
-  const [closing, setClosing] = useState(false)
+  // bugfix-s2 (FIX-2 §2.4): closing 从 bool 改 {run_id: bool} map —
+  // askEndRun 是逐 run 的, 旧布尔只喂首卡 ⇒ 结束第二个 run 时其按钮无 busy 态。
+  const [closing, setClosing] = useState({})
   const [archivingRun, setArchivingRun] = useState('')
-  const [holdingRun, setHoldingRun] = useState('')   // #210 Z批: 正在 hold/resume 的 run_id (防连点)
+  const [holdingRun, setHoldingRun] = useState('')   // #210 Z批: 正在 hold 的 run_id (防连点; #244 起 resume 入口已移收件箱)
   const [busy, setBusy] = useState({})               // {task_id: 'cancel'|'archive'}
   const [dlg, setDlg] = useState(null)               // 回复弹窗 {task, answer, picked, error}
   const [toast, setToast] = useState(null)           // {msg, type}
@@ -1486,31 +1482,12 @@ export default function TasksBoardView({ onChanged }) {
   // 却每次拖走整个 /api/tasks 列表 (实测 122KB/次 ≈ 1.4MB/min)。改为走
   // 轻量端点 GET /api/tasks?fields=active (只回 team_work_active 段, ~1KB)。
   // 首次挂载同样走轻量端点 —— 本视图压根不消费 d.tasks 列表。
-  const loadActive = useCallback(async () => {
-    try {
-      const d = await api.tasksActive()
-      const a = d.team_work_active || null
-      setActive(a)
-      setTasksErr('')
-      if (a?.run_id) {
-        try {
-          setActiveDetail(await api.teamWorkGet(a.run_id))
-          setActiveDetailErr('')
-        } catch (e) { setActiveDetailErr(fmtApiError(e)) }  // issue #84 B-4: 三态归因
-      } else {
-        setActiveDetail(null)
-      }
-    } catch (e) { setTasksErr(fmtApiError(e)) }  // issue #75 §3: 三态归因
-  }, [])
-
-  const loadRuns = useCallback(async () => {
-    try {
-      const d = await api.teamWorks(true, showArchived)
-      setRuns(d.team_works || d.runs || [])
-      setRunsErr('')
-    } catch (e) { setRunsErr(fmtApiError(e)) }
-  }, [showArchived])
-
+  // issue#272-C7r: 消费 team_work_actives 列表 (多 run 并行展示)。轻量端点
+  // 已扩容回全列表 (决策点①)。回落: team_work_actives 缺失/空时回落旧单键
+  // team_work_active (旧后端配新 dist 不崩)。
+  // bugfix-s2 (FIX-2): loadRunDetail 定义上移到 loadActive 之前 —
+  // loadActive 的 useCallback deps 引用 loadRunDetail, const TDZ 下
+  // 后置定义会在组件挂载时抛 ReferenceError。
   const loadRunDetail = useCallback(async (runId, { silent = false } = {}) => {
     if (!silent) setLoadingRun((s) => ({ ...s, [runId]: true }))
     try {
@@ -1523,6 +1500,34 @@ export default function TasksBoardView({ onChanged }) {
       if (!silent) setLoadingRun((s) => { const n = { ...s }; delete n[runId]; return n })
     }
   }, [])
+
+  const loadActive = useCallback(async () => {
+    try {
+      const d = await api.tasksActive()
+      // issue#272-C7r: 优先消费 team_work_actives 列表; 缺失时回落旧单键
+      const actives = Array.isArray(d.team_work_actives) && d.team_work_actives.length > 0
+        ? d.team_work_actives
+        : (d.team_work_active ? [d.team_work_active] : [])
+      setActives(actives)
+      // 向后兼容: active 仍指向首元素 (旧消费方零改)
+      const a = actives[0] || null
+      setActive(a)
+      setTasksErr('')
+      // bugfix-s2 (FIX-2): 对全部 actives 逐 run 静默拉详情 (复用既有
+      // loadRunDetail/runDetail/runErr map), 消灭 idx===0 单值拉取 —
+      // 旧版只对 actives[0] 拉详情, idx>0 卡片 detail 恒 null 永进骨架屏。
+      // loadRunDetail 稳定引用 (useCallback deps []), 不引发轮询重建。
+      actives.forEach((a) => { if (a?.run_id) loadRunDetail(a.run_id, { silent: true }) })
+    } catch (e) { setTasksErr(fmtApiError(e)) }  // issue #75 §3: 三态归因
+  }, [loadRunDetail])
+
+  const loadRuns = useCallback(async () => {
+    try {
+      const d = await api.teamWorks(true, showArchived)
+      setRuns(d.team_works || d.runs || [])
+      setRunsErr('')
+    } catch (e) { setRunsErr(fmtApiError(e)) }
+  }, [showArchived])
 
   // 操作后的统一刷新: 顶层两路 + 已展开任务详情
   const refresh = () => {
@@ -1591,7 +1596,8 @@ export default function TasksBoardView({ onChanged }) {
     text: t('tboard.confirm_finish_text'),
     okText: t('tboard.confirm_finish_ok'),
     action: async () => {
-      setClosing(true)
+      // bugfix-s2 (FIX-2 §2.4): closing 走 {run_id: bool} map — 逐 run busy 态
+      setClosing((c) => ({ ...c, [run.run_id]: true }))
       try {
         await api.teamWorkClose(run.run_id, { operator: 'console-ui' })
         setToast({ msg: t('tboard.finish_success'), type: 'ok' })
@@ -1599,7 +1605,7 @@ export default function TasksBoardView({ onChanged }) {
         onChanged?.()
       } catch (e) {
         setToast({ msg: t('tboard.finish_failed', { err: fmtApiError(e) }), type: 'bad' })
-      } finally { setClosing(false) }
+      } finally { setClosing((c) => { const n = { ...c }; delete n[run.run_id]; return n }) }
     },
   })
 
@@ -1642,22 +1648,8 @@ export default function TasksBoardView({ onChanged }) {
   })
 
   // ── 操作: 恢复挂起的链 ────────────────────────────────────────────
-  const askResumeRun = (run) => setConfirm({
-    title: t('tboard.confirm_resume_title'),
-    text: t('tboard.confirm_resume_text'),
-    okText: t('tboard.confirm_resume_ok'),
-    action: async () => {
-      setHoldingRun(run.run_id)
-      try {
-        const r = await api.teamWorkResume(run.run_id, { operator: 'console-ui' })
-        setToast(holdResultToast(r, 'resume', t))
-        await Promise.all([loadActive(), loadRuns()])
-        onChanged?.()
-      } catch (e) {
-        setToast({ msg: t('tboard.resume_failed', { err: e?.message || fmtApiError(e) }), type: 'bad' })
-      } finally { setHoldingRun('') }
-    },
-  })
+  // #244 (用户改判): 看板恢复入口已移除 —— 恢复移到收件箱 hold 行
+  // (ScheduleView.resumeRun), 看板 run 卡不再提供 resume。
 
   // ── 操作: 终止步骤 ────────────────────────────────────────────────
   const askCancel = (step) => setConfirm({
@@ -1770,17 +1762,28 @@ export default function TasksBoardView({ onChanged }) {
         </div>
       )}
 
-      {/* 当前任务卡 */}
-      {runs && active && (
-        <CurrentTaskCard active={active} detail={activeDetail} detailErr={activeDetailErr}
-          closing={closing}
-          onEnd={() => askEndRun({ run_id: active.run_id })}
-          onReplyCard={openReply} onCopy={onCopy}
-          onRetryDetail={loadActive}
-          busy={busy} onCancel={askCancel} onArchive={askArchive}
-          holding={holdingRun === active.run_id}
-          onHold={() => askHoldRun({ run_id: active.run_id })}
-          onShowTodo={() => openTodo(active)} t={t} />
+      {/* 当前任务卡 — issue#272-C7r: 多 run 并行展示 (team_work_actives 列表) */}
+      {runs && actives.length > 0 && (
+        <>
+          {actives.length > 1 && (
+            <div className="text-[13px] font-semibold text-dim mb-2">
+              {t('tboard.multi_active_title', { n: actives.length })}
+            </div>
+          )}
+          {actives.map((a, idx) => (
+            <CurrentTaskCard key={a.run_id || idx} active={a}
+              detail={runDetail[a.run_id]}
+              detailErr={runErr[a.run_id] || ''}
+              closing={!!closing[a.run_id]}
+              onEnd={() => askEndRun({ run_id: a.run_id })}
+              onReplyCard={openReply} onCopy={onCopy}
+              onRetryDetail={() => loadRunDetail(a.run_id)}
+              busy={busy} onCancel={askCancel} onArchive={askArchive}
+              holding={holdingRun === a.run_id}
+              onHold={() => askHoldRun({ run_id: a.run_id })}
+              onShowTodo={() => openTodo(a)} t={t} />
+          ))}
+        </>
       )}
 
       {/* 历史任务列表 */}
@@ -1816,8 +1819,6 @@ export default function TasksBoardView({ onChanged }) {
                 onRetryDetail={() => loadRunDetail(r.run_id)}
                 onEndRun={() => askEndRun(r)}
                 onArchiveRun={() => askArchiveRun(r)}
-                holding={holdingRun === r.run_id}
-                onResumeRun={() => askResumeRun(r)}
                 onReply={openReply} onCancel={askCancel} onArchive={askArchive}
                 onShowTodo={() => openTodo(r)} t={t} />
             ))

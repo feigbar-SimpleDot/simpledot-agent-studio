@@ -83,7 +83,7 @@ Fill **your own** Hermes `session_id` (reaper uses it to deliver worker reports 
   console session list.
 - **Never leave it empty** — empty = worker reports have nowhere to go, you "lose contact".
 
-### Advancing the next card (the key to strict serialization)
+### Advancing the next card (the key to strict serialization within a run)
 
 After the current card settles (you `hermes kanban complete` and the ledger's `current_card_id` is cleared):
 
@@ -95,7 +95,7 @@ curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/advance \
 ```
 
 advance: verifies previous card is settled (`current_card_id` is NULL) → occupies the slot → spawns the worker. Calling
-advance before the previous card settles → **409 reject** (serialization iron rule; prevents parallel construction).
+advance before the previous card settles → **409 reject** (serialization iron rule **within the run**; prevents parallel construction).
 
 ### Adding cards mid-flow (backflow scenarios: review reject → fix card / re-review card)
 
@@ -115,7 +115,7 @@ curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/cards \
 
 - Same prerequisite as before: create the card via `hermes kanban create` first; **this endpoint only registers, does
   not occupy slot or dispatch**.
-- After registration, dispatch via `advance` one at a time (strict serialization unchanged).
+- After registration, dispatch via `advance` one at a time (strict serialization within the run unchanged).
 - Added cards automatically inherit the run's `project_workspace` (deliverable root); `required_files` will not
   mis-place into the task directory.
 - Idempotent: re-registering the same card does not double-count; one card cannot belong to two runs.
@@ -127,8 +127,10 @@ When a card cannot continue and you need to yield to the next inbox task,
 `POST /api/team-work/<run_id>/hold` freezes the chain (the worker process is
 **not** killed, `current_card_id` is left alone; the run's inbox task goes to
 `hold` and the next inbox task starts its countdown normally). When the user
-asks to resume this run, `POST /api/team-work/<run_id>/hold/resume` thaws it
-(a second ACTIVE run ⇒ 409).
+asks to resume this run, `POST /api/team-work/<run_id>/hold/resume` thaws it — when the slot budget is
+full the resume is **queued, not rejected** (HTTP 200 + `queued:true`, the run stays HOLD, and is
+auto-restored to the queue top once every ACTIVE run has closed — #244 semantics; the old
+"409 another run is already running" answer is retired).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/hold \
@@ -148,10 +150,15 @@ for freezing and thawing a chain" section):
   asks. main must never hold on its own without a user instruction.
 - **After hold**: do not advance, do not dispatch; on a knock/notification check
   the run status first — if HOLD, do not process and do not resume.
-- **Error handling**: 409 "another run is already running" → report faithfully
-  to the user and wait for their decision; main must never auto-close another
-  run to free the slot; 404 → verify the run_id; idempotent success
-  (`was_already:true`) → acknowledge normally.
+- **Error handling**: an over-limit resume is **queued, not rejected** —
+  HTTP 200 with `queued:true`, the run stays HOLD and is auto-restored to
+  the queue top once every ACTIVE run has closed (#244 semantics; the old
+  "409 another run is already running" answer was retired). A 409 on
+  hold/resume now only means an unknown or terminal run, or a concurrent
+  status change → report it faithfully to the user and wait for their
+  decision; main must never auto-close another run to free the slot;
+  404 → verify the run_id; idempotent success (`was_already:true`) →
+  acknowledge normally.
 - **Acknowledgement**: after every hold/resume call report the result (success
   or failure reason) back to the user — no black boxes.
 - **Boundary restated**: hold ≠ abandon (abandon goes through close/archive);
@@ -211,10 +218,15 @@ Rules:
 
 ### Guards (built into launch, you don't judge yourself)
 
-- **An ACTIVE run already exists → 409**: only one Team Work at a time. Close the old one first (`POST /api/team-work/<run_id>/close`),
-  then launch.
+- **Slot guard (issue #272)**: up to `max_parallel_runs` (settings key, int 1..8, default 1) ACTIVE runs platform-wide,
+  at most one ACTIVE per workspace (NULL-workspace runs share the "empty bucket"). A launch against a full slot set answers a
+  structured 409: top-level `kind=parallel_limit` (with `current_count`/`max_parallel`) or `kind=workspace_busy` (with
+  `workspace`/`conflicting_run_id`) — relay the reason to the user verbatim, never work around it. (Endpoint contract:
+  launch answers HTTP 200 and carries the error code in the body `code` field.)
 - **First card dispatch fails → auto rollback**: run auto-closes + cards archived, no half-baked ACTIVE, can re-launch.
-- **DB partial unique index backstop**: even under a race only one ACTIVE run can land in the DB.
+- **DB per-workspace unique index backstop**: at most one ACTIVE run per workspace can land in the DB (expression unique
+  index `idx_team_work_workspace_active`, issue #272 C1 — the old global single-ACTIVE index was dropped); a race loser
+  gets a structured 409 (`workspace_busy`).
 
 ## Iron Rules
 
@@ -222,8 +234,9 @@ Rules:
 2. **Dispatch goes through launch, not CLI.** At launch, the run enters the ledger, the board sees it, reaper scans it.
    `mw.cli dispatch` is the legacy single-task path, doesn't write `team_work_runs`, in the Team Work system it is an
    **orphan**: the board can't see it, reaper doesn't settle it, reports don't come back.
-3. **Strict serialization.** launch only dispatches the first card; every subsequent card, after you complete the
-   previous one, goes through advance. Never dispatch multiple in parallel (causes duplicate work, state conflicts).
+3. **Strict serialization within a run.** launch only dispatches the first card; every subsequent card, after you complete the
+   previous one, goes through advance. Never dispatch multiple cards in parallel inside one run (causes duplicate work, state
+   conflicts) — across runs, parallelism up to `max_parallel_runs` is allowed (issue #272; see the slot guard above).
 4. **Don't ask the user for information on the worker's behalf.** When the worker is missing info, it writes
    `.clarify.json` itself; the question will wake you via reaper; you answer and resume in the same session.
 5. **No auto-retry on failure.** blocked tasks wait for you, never re-dispatch (preventing duplicate work).
@@ -294,7 +307,8 @@ write `.tmp` then `mv`, to avoid reaper reading a half-finished file)** — othe
 is not a settle signal (that's the HTTP return value of `POST /chat`, not a worker-exit event; the worker hermes session
 is long-idle, no "exit" concept).
 
-⚠️ **reaper only scans cards under the current ACTIVE run** (single- task serialization iron rule). Cards that didn't go
+⚠️ **reaper scans the cards under every ACTIVE run** (per-run settlement since issue #272 C5; the card-level serialization
+iron rule still binds within each run). Cards that didn't go
 through launch (no `team_work_run_id`) are SKIPped by reaper, never settle — this is why you must go through launch.
 
 ## View Results + Advance
@@ -303,7 +317,7 @@ After the worker finishes, harvest only writes the ledger report (**does not cha
 via chat. You read the `worker_report`'s verdict and decide yourself:
 
 - `COMPLETE` → you call `hermes kanban complete <task_id>` to settle, then `POST /api/team-work/<run_id>/advance` to
-  advance to the next card (strict serialization)
+  advance to the next card (strict serialization within the run)
 - `NEED_CLARIFICATION` → after answering, `mw resume --task <id> --instruction "..."`
 - `FAILED` → change direction / swap worker / create follow-up card / give up (worker self-reports can't-do, or platform
   times out; check `worker_report.why` to differentiate)

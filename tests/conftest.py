@@ -18,6 +18,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+# PLUGIN-ARCH s2: plugins 根也进 path,让 `import notify.*` 可解析
+# (notify 已整包迁至 plugins/notify/, 测试经此路径 import, 不碰平台包树)。
+if str(ROOT / "plugins") not in sys.path:
+    sys.path.insert(1, str(ROOT / "plugins"))
 
 # 钉部署时钟为 zh-cn(架构 §6.1 / D3)
 os.environ.setdefault("MW_LANG", "zh-cn")

@@ -44,7 +44,8 @@ function fmtBytes(n) {
 // issue #158: 删除二次确认对话框 (PLAN §2.4 第一层)。
 // ★ 必须展示**完整相对路径** (同名文件跨目录常见, 只显示名会删错) + 大小 +
 //   不可撤销提示; 不含绝对路径 (零回显纪律)。取消 ⇒ 零网络请求零副作用。
-function DeleteConfirmDialog({ entry, busy, onCancel, onConfirm }) {
+// PLUGIN-UI s3 §5.3 (A-05): 仅加 export 关键字供 FilesView 复用 — 函数体/调用点零改动。
+export function DeleteConfirmDialog({ entry, busy, onCancel, onConfirm }) {
   const { t } = useTranslation()
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center
@@ -77,7 +78,8 @@ function DeleteConfirmDialog({ entry, busy, onCancel, onConfirm }) {
 }
 
 // 底部动作条 (UX §1.2 + AC-D3: 常驻可用; issue #158 加上传/删除)
-function ActionBar({ project, selection, cwd, uploading, onPickFiles,
+// PLUGIN-UI s3 §5.3 (A-05): 仅加 export 关键字供 FilesView 复用 — 函数体零改动。
+export function ActionBar({ project, selection, cwd, uploading, onPickFiles,
                      onRequestDelete }) {
   const { t } = useTranslation()
   // 上传目标: 选中目录 → 该目录; 否则当前浏览目录 cwd ("" = 项目根)

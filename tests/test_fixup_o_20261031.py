@@ -202,7 +202,15 @@ def test_f2_zh_side_unchanged_and_key_set_equal():
     assert zh["schedule.err_bad_transition"] == "当前状态不允许该操作", \
         zh["schedule.err_bad_transition"]
     assert set(en) == set(zh), "F-2 不得增删键"
-    assert len(en) == 232, f"mw/i18n 顶层键数变了: {len(en)} (锚 232)"
+    # issue#272 C4: 键数锚 232 → 234 (新增 schedule.err_parallel_limit /
+    # schedule.err_workspace_busy 双语两键, 槽位化 409 文案; 键集仍相等)
+    # PLUGIN-ARCH s2c: 键数锚 234 → 235 (新增 console.note.plugins_get 双语
+    # 一键 — GET /api/plugins 发现投影 note, §10 B6; 键集仍相等)
+    # PLUGIN-UI s4 (卡 t_7e656cc3): 键数锚 235 → 238 (新增 console.err.
+    # plugin_name_invalid / plugin_enabled_bool / plugin_unreadable 双语三键
+    # — PUT /api/plugins/<name>/enabled 写通道闸文案, ARCH-PLUGIN-UI §3.4;
+    # 键集仍相等)
+    assert len(en) == 238, f"mw/i18n 顶层键数变了: {len(en)} (锚 238)"
 
 
 def test_f2_no_schedule_wording_in_mw_locale_values():

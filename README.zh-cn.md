@@ -67,6 +67,18 @@ open http://<host>:8700            # 控制台：聊天 / 看板 / 文件 / work
 
 中文视频请搜索视频号 “SimpleClaw智能体工厂”。
 
+## 插件系统
+
+平台支持位于 `plugins/` 下的自包含插件：一个插件一个目录
+（`plugin.json` 自描述 + `start.sh` 启动脚本），启用/停用通过
+`enabled.json` 登记 + 重启容器生效，loader 故障隔离——坏插件绝不阻塞
+平台启动。每个启用插件的配置键在控制台设置页动态渲染，保存即写回
+`plugin.json`。
+
+- 开发规范全文：[docs/PLUGIN-DEV.md](docs/PLUGIN-DEV.md)
+- 权威规格：[design.md §12](design.md)
+- 参考实现：[`plugins/notify/`](plugins/notify/)
+
 ## 致谢
 
 本平台建立在以下开源项目的肩膀上：

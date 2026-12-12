@@ -1,0 +1,144 @@
+# 03-main-deployment.yaml — main Deployment + Service (定稿)
+# 关键决策 (评估 §3.1):
+# - strategy: Recreate (ledger.db/kanban.db 是 sqlite 单写者, 禁止双实例并挂)
+# - runAsUser/fsGroup 10000 (容器 hermes uid, install.sh:396-399 同纪律)
+# - initContainer 复刻 install.sh 播种语义: root 跑、existing-kept、非空不覆盖
+# 变量: __IMAGE__ / __NODEPORT_CONSOLE__ / __HOST_DATA_ROOT__ 由 k3s_install.sh 渲染
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hermes-main
+  namespace: hermes-agents
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: hermes-main } }
+  template:
+    metadata: { labels: { app: hermes-main } }
+    spec:
+      # issue #256: k8s 等价 compose stop_grace_period 90s — 必须 > HERMES_RESTART_DRAIN_TIMEOUT
+      #   (60s, 见 02-configmap-env.yaml), 否则 drain 未完即 SIGKILL。
+      terminationGracePeriodSeconds: 90
+      securityContext: { runAsUser: 10000, runAsGroup: 10000, fsGroup: 10000 }
+      initContainers:
+        # ── seed: mw_data 首装播种 (existing kept, 对齐 install.sh:298 + 评估 §3.4) ──
+        # 必须 root (issue #105: 播种判空必须 root helper); 非空不覆盖。
+        - name: seed
+          image: __IMAGE__
+          # 复刻 s6 ENTRYPOINT 坑: 必须 --entrypoint sh (install.sh:180-183)
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              # registry.json: k3s 形态 seed 写空 {} (P8 实机修复: repo mw/registry.json
+              # 是旧 docker 主机默认值 旧 docker 主机+旧key, 拷入后 console 永远离线;
+              # worker 条目由 k3s_worker.sh deploy 时登记/提示)。existing kept 不变。
+              [ -f /mw_data/registry.json ]  || printf '{}\n' > /mw_data/registry.json
+              # workflows.yaml: 卷内不存在才从代码目录拷入 (existing kept)
+              [ -f /mw_data/workflows.yaml ] || cp /code/mw/workflows.yaml /mw_data/workflows.yaml
+              chmod 666 /mw_data/registry.json /mw_data/workflows.yaml 2>/dev/null || true
+              # optdata/main 迁移播种 (非空不覆盖, 对齐 install.sh:154-178;
+              # /seed-src = $HOST_DATA_ROOT/migrate/optdata-main, docker 命名卷导出目录, 稳态可空)
+              if [ -z "$(ls -A /opt/data 2>/dev/null)" ] && [ -n "$(ls -A /seed-src 2>/dev/null)" ]; then
+                cp -a /seed-src/. /opt/data/
+                chown -R 10000:10000 /opt/data
+              fi
+          securityContext: { runAsUser: 0 }
+          volumeMounts:
+            - { name: mw-data, mountPath: /mw_data }
+            - { name: opt-data, mountPath: /opt/data }
+            - { name: code, mountPath: /code, readOnly: true }
+            - { name: seed-src, mountPath: /seed-src }   # 迁移期一次性导出目录, 稳态为空
+        # ── ui-dist: 复刻 install.sh §3 拷贝语义 (评估 §3.3) ──
+        # code 卷只读, 故写目标是 share_workspace 卷 (console 读取优先级天然支持此通道,
+        # console.py:414-438); stamp 与 index.html 实测字节严格一致, 否则 console 静默兜底页。
+        - name: ui-dist
+          image: __IMAGE__
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              SRC=/code/ui/dist/index.html
+              [ -f "$SRC" ] || { echo "WARN: $SRC 不存在, console 回退内置兜底页"; exit 0; }
+              mkdir -p /share_workspace/ui_dist
+              cp "$SRC" /share_workspace/ui_dist/index.html
+              if command -v md5sum >/dev/null 2>&1; then
+                MD5=$(md5sum /share_workspace/ui_dist/index.html | cut -d" " -f1)
+              else
+                MD5=$(python3 -c 'import hashlib,sys;print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' /share_workspace/ui_dist/index.html)
+              fi
+              SIZE=$(wc -c < /share_workspace/ui_dist/index.html | tr -d "[:space:]")
+              NOW=$(date -Iseconds 2>/dev/null || date "+%Y-%m-%dT%H:%M:%S%z")
+              printf '{\n  "commit_short": "",\n  "build_md5": "%s",\n  "build_size": %s,\n  "installed_at": "%s"\n}\n' \
+                "$MD5" "$SIZE" "$NOW" > /share_workspace/ui_dist/.stamp.json
+              chown -R 10000:10000 /share_workspace/ui_dist 2>/dev/null || true
+          securityContext: { runAsUser: 0 }
+          volumeMounts:
+            - { name: share-workspace, mountPath: /share_workspace }
+            - { name: code, mountPath: /code, readOnly: true }
+      containers:
+        - name: hermes-main
+          image: __IMAGE__
+          command: ["/opt/mwroot/deploy/main_entry.sh"]   # main.compose.yaml:25
+          ports:
+            - { containerPort: 8700, name: console }
+            - { containerPort: 8642, name: gateway }
+            # 8642 仅集群内 Service 可达, 不发布宿主端口 (对齐 issue #109)
+          envFrom:
+            - configMapRef: { name: hermes-env }
+          env:
+            - name: API_SERVER_KEY
+              valueFrom: { secretKeyRef: { name: hermes-keys, key: API_SERVER_KEY } }
+          volumeMounts:
+            - { name: opt-data, mountPath: /opt/data }
+            - { name: mw-data, mountPath: /mw_data }
+            - { name: share-workspace, mountPath: /share_workspace }
+            - { name: code, mountPath: /opt/mwroot/mw, subPath: mw, readOnly: true }
+            - { name: code, mountPath: /opt/mwroot/deploy, subPath: deploy, readOnly: true }
+            # PLUGIN-ARCH §4.5.5 (R1, 2026-12-11 user ruling): plugin tree writable in-container — console writes back plugin.json config sections; the original "zero plugin-dir writes" premise (s2 R2, readOnly) is superseded. Code-volume side-effect acknowledged: console saves surface as uncommitted diffs in the host repo worktree (config values are user data; git hygiene is ops' business).
+            - { name: code, mountPath: /opt/mwroot/plugins, subPath: plugins }
+            # skills 4 个 subPath :ro 挂载 + soul 整卷 (对齐 main.compose.yaml:64-72;
+            # ConfigMap key <sk>__SKILL.md 由 k3s_install.sh 生成)
+            - { name: skills, mountPath: /opt/data/skills/agent-matrix/mw-task-dispatch/SKILL.md, subPath: mw-task-dispatch__SKILL.md, readOnly: true }
+            - { name: skills, mountPath: /opt/data/skills/agent-matrix/team-work-chain-advance/SKILL.md, subPath: team-work-chain-advance__SKILL.md, readOnly: true }
+            - { name: skills, mountPath: /opt/data/skills/agent-matrix/team-work-chain-orchestration/SKILL.md, subPath: team-work-chain-orchestration__SKILL.md, readOnly: true }
+            - { name: skills, mountPath: /opt/data/skills/agent-matrix/worker-message-relay/SKILL.md, subPath: worker-message-relay__SKILL.md, readOnly: true }
+            # main_entry.sh 的 ln -sfn 发布逻辑零改动 (main_entry.sh:22-27)
+            - { name: soul, mountPath: /opt/soul-src, readOnly: true }
+            # Q7 拍板: 无 webui / pixel-office 挂载
+      volumes:
+        - { name: opt-data, persistentVolumeClaim: { claimName: pvc-main-opt-data } }
+        - { name: mw-data, persistentVolumeClaim: { claimName: pvc-mw-data } }
+        - { name: share-workspace, persistentVolumeClaim: { claimName: pvc-share-workspace } }
+        - { name: code, persistentVolumeClaim: { claimName: pvc-code } }
+        - { name: seed-src, hostPath: { path: __HOST_DATA_ROOT__/migrate/optdata-main, type: DirectoryOrCreate } }
+        - { name: skills, configMap: { name: hermes-skills } }
+        - { name: soul, configMap: { name: hermes-soul } }
+---
+# P5 实机修复: gateway 8642 从 NodePort Service 拆出为独立 ClusterIP Service。
+# 旧写法 8642 与 console 同在一个 NodePort Service, k8s 给未指定 nodePort 的 8642
+# 自动分配随机端口并监听所有接口, 违背 issue #109「8642 不发布宿主端口」的设计意图。
+# Service 名保持 hermes-main: worker 侧 registry api_url http://hermes-<name>:8642
+# 的集群内 DNS 解析不受影响 (main gateway 被 worker 访问同样走 hermes-main:8642)。
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermes-main
+  namespace: hermes-agents
+spec:
+  selector: { app: hermes-main }
+  ports:
+    - { name: gateway, port: 8642, targetPort: 8642 }
+  type: ClusterIP
+---
+# console 专用 NodePort (NodePort 只留 8700, 见 P5)
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermes-main-console
+  namespace: hermes-agents
+spec:
+  selector: { app: hermes-main }
+  ports:
+    - { name: console, port: 8700, targetPort: 8700, nodePort: __NODEPORT_CONSOLE__ }
+  type: NodePort

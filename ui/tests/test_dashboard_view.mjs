@@ -251,14 +251,20 @@ test('T14 activeWorkers: team_work_active ∪ live[] (OQ-5 口径 + CC轮 §4.1 
   assert(out3.length === 1 && out3[0].name === 'coder' && out3[0].viaRun === true, 'run 侧 worker 不应被 thinking 过滤误伤')
 })
 
-// ── T15 NIT-1 防回归锚 (REVIEW dashboard-cockpit-20261105) ──
-test('T15 TokenBarChart 创建 effect 用 itemsRef 初始化数据 (语言切换无空窗)', () => {
-  // NIT-1: 创建 effect deps=[t], 语言切换销毁重建。若初始 data 为空而 items
-  // 引用未变, 数据 effect 不重跑 ⇒ 空窗 ≤5s。回退成 labels:[] 空初始化 ⇒ 本锚红。
-  // (全文件锚: 本文件两处 new Chart 均无空数组初始化, 环图本就带初始数据)
-  assert(!/labels:\s*\[\s*\]/.test(dash), 'DashboardView 出现空 labels 初始化 (NIT-1 空窗回归)')
-  assert(!/data:\s*\[\s*\]/.test(dash), 'DashboardView 出现空 data 初始化 (NIT-1 空窗回归)')
-  assert(/barDataOf\(itemsRef\.current/.test(dash), 'TokenBarChart 创建 effect 未用 itemsRef.current 初始化 (NIT-1 修复被回退)')
+// ── T15 dashboard-redesign 静态守护: 图表全部移除 → share bar / ranked list ──
+// 依据 UX-DESIGN §1.3 H1/H2/H6 + §2.3: 环图与两张竖向柱图删除 (编码阶梯:
+// 角度比较最差 → 分段 share bar + ranked list); Chart.js 依赖整体移除。
+// 反证: 环图/柱图回退 (new Chart / chart.js import 再现) ⇒ 本锚红。
+test('T15 图表移除: 无 Chart.js, 环图/柱图组件删除, share bar + ranked list 在位', () => {
+  assert(!dash.includes('chart.js'), 'DashboardView 仍 import chart.js (重设计要求图表全部移除)')
+  assert(!dash.includes('new Chart'), 'DashboardView 仍 new Chart (重设计要求图表全部移除)')
+  assert(!dash.includes('InboxDonutChart'), 'InboxDonutChart 未移除 (H1 混合总数说谎回归)')
+  assert(!dash.includes('TokenBarChart'), 'TokenBarChart 未移除 (H2 无基线柱图回归)')
+  assert(dash.includes('function InboxShareBar'), '缺 InboxShareBar (F1 分段 share bar + 图例)')
+  assert(dash.includes('function RankedList'), '缺 RankedList (F2/F3 ranked list)')
+  // missing 语义红线: '—' 不画假 0 (ranked list 与收口 token 列)
+  assert(dash.includes("it.missing ? '—'"), 'RankedList missing 未走 — 口径 (禁假 0)')
+  assert(!dash.includes('chart_total'), 'chart_total 混合总数引用回归 (H1)')
 })
 
 // ── T16 CC轮 §4.2 静态守护: dashboard 新任务按钮已移除 ──
@@ -270,108 +276,94 @@ test('T16 dashboard 无快速添加任务入口 (CC轮 §4.2: quickAddBtn/onQuic
   assert(app.includes('openCoreFeatures'), 'App.jsx openCoreFeatures 被误删 (header 核心功能按钮红线)')
 })
 
-// ── T17 issue #229 GG轮 静态守护: worker 行双栏两张并列大卡 (用户评论 2287) ──
-// 依据 ADJUDICATION-GG §3: PC 宽屏 worker 行 = 左右两张等宽高并列大卡撑满一行
-// (grid xl:grid-cols-2 + items-stretch); 左卡「工作中」(z1_working_title) 头像
-// 带动效边框 (.wcard-avatar-live); 右卡「空闲」(r4_idle) 列表卡内滚动
-// (max-h + overflow-auto)。旧 e03d36b 单一 flex-wrap 混排流必须移除。
+// ── T17 dashboard-redesign 静态守护: A-G 信息架构布局网格 ──────────
+// 依据 UX-DESIGN §2.1/§2.2/§5: C KPI 条 grid-cols-2 md:3 lg:5;
+// D/E 行 xl:[420px,1fr]; F 行 md:2 列 2xl:3 列; G 行 lg:2 列;
+// B 注意力条仅有问题时渲染 (≤3 chip); A 头部 Live pill; stale 页级提示。
 // 硬约束: 两态判定口径 (workingWorkers/idleWorkers 派生) 一字不动 —— 本锚
 // 同时是口径不回退的反证锚 (T14 activeWorkers 锚独立在位, 不得改)。
-test('T17 #229 双栏两张并列大卡布局 (静态守护, 2287 新口径)', () => {
-  const css = read('../src/index.css')
-  // 1) IdleWorkerCard 紧凑条目行 (头像24 + truncate + 仅对话按钮, 零新键)
-  assert(!dash.includes('IdleWorkerRow'), 'IdleWorkerRow 仍存在 (#229 要求紧凑条目)')
-  const cStart = dash.indexOf('function IdleWorkerCard')
-  assert(cStart >= 0, '缺 IdleWorkerCard 组件')
-  const card = dash.slice(cStart, dash.indexOf('\n}', cStart) + 2)
-  for (const cls of ['h-10', 'rounded-xl', 'border border-line', 'bg-panel', 'px-3']) {
-    assert(card.includes(cls), `IdleWorkerCard 缺紧凑条目类 '${cls}'`)
+test('T17 重设计布局网格 + 注意力条条件渲染 + stale 态 (静态守护)', () => {
+  // 1) 网格断点 (§2.2/§5)
+  assert(dash.includes('grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5'),
+    'KPI 条必须 grid-cols-2 md:3 lg:5 (§2.2)')
+  assert(dash.includes('grid grid-cols-1 xl:grid-cols-[420px_1fr]'),
+    'D/E 行必须 xl 双栏 [420px,1fr] (§2.2)')
+  assert(dash.includes('grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3'),
+    'F 行必须 md 2 列 / 2xl 3 列 (§2.2)')
+  assert(dash.includes('grid grid-cols-1 lg:grid-cols-2'),
+    'G 行必须 lg 2 列 (§2.2)')
+  // 2) B 注意力条: 无问题整行不渲染 (§4.4)
+  assert(dash.includes('attentionChips.length > 0'),
+    '注意力条必须条件渲染 (无问题整行消失, §4.4)')
+  for (const k of ['dashboard.attention_hold', 'dashboard.attention_reaper',
+                   'dashboard.attention_auto_off', 'dashboard.attention_view']) {
+    assert(dash.includes(k), `注意力条缺词条引用 ${k}`)
   }
-  assert(/size=\{24\}/.test(card), 'IdleWorkerCard 头像必须 24px')
-  assert(card.includes('truncate'), 'IdleWorkerCard 名字必须 truncate')
-  assert(card.includes('dashboard.enter_chat'), 'IdleWorkerCard 对话按钮必须复用 dashboard.enter_chat (零新键)')
-  assert((card.match(/<button/g) || []).length === 1, 'IdleWorkerCard 应仅一个对话按钮')
-  // 2) Z1 = 双栏 grid (等宽 xl:grid-cols-2 + 等高 items-stretch, 窄屏堆叠);
-  //    旧 flex-wrap 混排流 (被否决的 e03d36b) 必须移除
-  const sStart = dash.indexOf('<section className="flex flex-col min-h-[180px]">')
-  assert(sStart >= 0, 'Z1 section 容器字面被改动 (min-h-[180px])')
-  const zone = dash.slice(sStart, dash.indexOf('</section>', sStart))
-  assert(!zone.includes('flex flex-wrap gap-4'),
-    '旧单一 flex-wrap 混排容器未移除 (2287 已否决混排同流口径)')
-  assert(zone.includes('grid grid-cols-1 xl:grid-cols-2') && zone.includes('items-stretch'),
-    'Z1 必须为双栏 grid (grid-cols-1 xl:grid-cols-2 + items-stretch 等高撑满一行)')
-  // 3) 左卡「工作中」在前、右卡「空闲」在后; 标题复用孤儿键零新键
-  const iWorkTitle = zone.indexOf('dashboard.z1_working_title')
-  const iIdleTitle = zone.indexOf('dashboard.r4_idle')
-  assert(iWorkTitle >= 0 && iIdleTitle >= 0, '双栏标题缺 z1_working_title / r4_idle (复用现成键)')
-  assert(iWorkTitle < iIdleTitle, '左卡必须为工作中、右卡为空闲')
-  const iWork = zone.indexOf('workingWorkers.map')
-  const iIdle = zone.indexOf('idleWorkers.map')
-  assert(iWork >= 0 && iIdle >= 0, '双栏缺 workingWorkers/idleWorkers map')
-  assert(iWork < iIdle, 'working 列表必须在左卡 (源码序在前)')
-  // 4) 卡内滚动: 两栏内容区各自 max-h + overflow-auto (高度不够卡内上下滚动)
-  const scrolls = zone.match(/max-h-\[[^\]]+\][^"]*overflow-auto|overflow-auto[^"]*max-h-\[[^\]]+\]/g) || []
-  assert(scrolls.length >= 2, `双栏内容区必须各自 max-h + overflow-auto (实测 ${scrolls.length})`)
-  // 5) working 头像动效边框: WorkerAvatar live 变体 → .wcard-avatar-live
-  //    (复用 wcard-live-border 同款 keyframes); WorkerRunCard 挂 live;
-  //    双通道降级 (.anim-stopped + prefers-reduced-motion 停死清单)
+  // 3) A 头部 Live pill (§2.3 A) + stale 页级提示 (§4.2)
+  assert(dash.includes('dashboard.updated_ago') && dash.includes('dashboard.live'),
+    'A 头部缺 Live pill updated_ago 词条引用')
+  assert(dash.includes('dashboard.stale_note') && dash.includes('opacity-40'),
+    'stale 态缺页级提示 + 数据区变暗 (§4.2)')
+  // 4) D 发射控制: LCD 375px 缩 28px (§5) + 立即开始链路保留
+  assert(dash.includes('text-[28px] sm:text-[34px]'), 'LCD 未做 375px 缩 28px (§5)')
+  assert(dash.includes('dashboard.r5_launch'), 'D 区缺 r5_launch 标题')
+  // 5) D' 工作中 worker 紧凑行 + G1 空闲 chip 流 (§2.3 D'/G1)
+  assert(dash.includes('function WorkerRow'), '缺 WorkerRow 紧凑行组件')
+  assert(dash.includes('function IdleChip'), '缺 IdleChip 空闲 chip 组件')
+  assert(dash.includes('dashboard.idle_empty'), '空闲空态缺 idle_empty 词条 (§4.9)')
+  assert(!dash.includes('IdleWorkerCard'), 'IdleWorkerCard 大行未移除 (G1 应 chip 流)')
+  assert(!dash.includes('WorkerRunCard'), 'WorkerRunCard 64px 大卡未移除 (H5 密度问题回归)')
+  // working 头像动效边框保留在 24px 紧凑行 (WorkerAvatar live 变体)
   assert(/function WorkerAvatar\(\{[^}]*live = false[^}]*\}\)/.test(dash),
     'WorkerAvatar 缺 live 变体 prop')
   assert(dash.includes("'wcard-avatar-live'"), 'WorkerAvatar live 分支缺 .wcard-avatar-live 类')
-  assert(/<WorkerAvatar name=\{name\} avatar=\{avatar\} size=\{64\} live\s*\/>/.test(dash),
-    'WorkerRunCard working 头像未挂 live (动效边框须落在头像)')
-  assert(!dash.includes('wcard-live w-[260px]'), '旧卡级动效 + 固定 260px 宽未移除 (双栏改造后条目应 w-full)')
+  const css = read('../src/index.css')
   assert(css.includes('.wcard-avatar-live') && css.includes('animation: wcard-live-border'),
     'index.css 缺 .wcard-avatar-live 动效 (复用 wcard-live-border keyframes)')
   assert(css.includes('.anim-stopped .wcard-avatar-live'), '.wcard-avatar-live 缺 .anim-stopped 降级')
   assert(/prefers-reduced-motion[\s\S]*\.wcard-avatar-live/.test(css),
     '.wcard-avatar-live 缺 prefers-reduced-motion 停死降级')
-  // 6) 空态: 双区皆空保留 z1_empty 占位 (零新键)
-  assert(zone.includes('workingWorkers.length === 0 && idleWorkers.length === 0')
-    && zone.includes('dashboard.z1_empty'), '双区皆空必须保留空态占位 (复用 z1_empty)')
-  // 7) 两态判定口径硬约束一字不动 (main 裁决 4 红线; 布局单不得触碰分类)
+  // 6) 两态判定口径硬约束一字不动 (main 裁决 4 红线; 布局单不得触碰分类)
   assert(dash.includes('const workingWorkers = [...actives].sort((a, b) => a.name.localeCompare(b.name))'),
     'workingWorkers 派生口径被改动 (硬约束: 一字不动)')
   assert(dash.includes('.filter((w) => w.online && !activeNames.has(w.name))'),
     'idleWorkers 派生口径被改动 (硬约束: registry online 且不在活跃集)')
 })
 
-// ── T18 issue #235 静态守护: 工作中卡三行增信息 ──────────────────
-// 依据: ADJUDICATION-HH §2.2 默认口径 —— 当前 task 标题 / 持续时间 /
-// 最近一次输出(截断) 三行, 任一行数据缺失该行不渲染。
-test('T18 #235 WorkerRunCard 三行增信息 (静态守护)', () => {
-  // 1) 组件签名吃三新 prop
-  const sig = /function WorkerRunCard\(\{[^}]*taskTitle[^}]*taskStartedAt[^}]*taskResult[^}]*\}\)/
-  assert(sig.test(dash), 'WorkerRunCard 缺 taskTitle/taskStartedAt/taskResult props')
-  // 2) 三行条件渲染 + 双语新键引用 (空则不渲染 = `{x && (` 形态)
-  const cStart = dash.indexOf('function WorkerRunCard')
+// ── T18 dashboard-redesign 静态守护: D' 紧凑行信息口径 + dist 重建 ──
+// 依据 UX-DESIGN §2.3 D': 24px live 头像 + 名字 + 当前卡标题 + 时长 + [对话];
+// 当前卡数据仅经 w.viaRun && twa 门控喂入 (仅 run 侧 worker; SSE 活体无 run
+// 不喂); 持续时间走 formatCardDuration 纯函数 (T19 vm 直测面)。
+test('T18 D\' 紧凑行口径 + 新词条双语 + dist 重建 (静态守护)', () => {
+  const cStart = dash.indexOf('function WorkerRow')
+  assert(cStart >= 0, '缺 WorkerRow 组件')
   const card = dash.slice(cStart, dash.indexOf('\n}', cStart) + 2)
-  for (const [cond, key] of [
-    ['{taskTitle && (', 'dashboard.r4_task_label'],
-    ['{duration && (', 'dashboard.r4_duration_label'],
-    ['{output && (', 'dashboard.r4_output_label'],
-  ]) {
-    assert(card.includes(cond), `缺条件渲染 '${cond}' (数据缺失该行必须不渲染)`)
-    assert(card.includes(key), `缺 i18n 键引用 '${key}'`)
-  }
-  // 3) 持续时间/截断走导出纯函数 (vm 直测面) + 输出行 title 悬停全文
-  assert(dash.includes('formatCardDuration(taskStartedAt'), '持续时间未走 formatCardDuration 纯函数')
-  assert(dash.includes('truncateOutput(taskResult)'), '最近输出未走 truncateOutput 纯函数')
-  assert(/title=\{taskResult\}/.test(card), '输出行缺 title 悬停全文')
-  // 4) 调用点从 team_work_active 段喂三键 (仅 viaRun worker; SSE 活体无 run 不喂)
-  assert(dash.includes('twa.current_card_title') && dash.includes('twa.current_card_started_at')
-    && dash.includes('twa.current_card_result'), '调用点未从 twa 消费 current_card_title/started_at/result')
-  assert((dash.match(/w\.viaRun && twa/g) || []).length === 3,
-    '三 prop 必须全部经 w.viaRun && twa 门控 (仅 run 侧 worker 喂数)')
-  // 5) 双语新键在位 (T4 键集对等锚另护)
-  for (const k of ['r4_task_label', 'r4_duration_label', 'r4_output_label']) {
+  assert(/size=\{24\}/.test(card), 'WorkerRow 头像必须 24px (§2.3 D\')')
+  assert(card.includes('formatCardDuration(startedAt'), '持续时间未走 formatCardDuration 纯函数')
+  assert(card.includes('dashboard.enter_chat'), '对话按钮必须复用 dashboard.enter_chat (零新键)')
+  assert((card.match(/<button/g) || []).length === 1, 'WorkerRow 应仅一个对话按钮')
+  // 调用点从 team_work_active 段喂当前卡标题/时长 (仅 viaRun worker 门控)
+  assert(dash.includes('twa.current_card_title') && dash.includes('twa.current_card_started_at'),
+    '调用点未从 twa 消费 current_card_title/started_at')
+  assert((dash.match(/w\.viaRun && twa/g) || []).length === 2,
+    '当前卡标题/时长两 prop 必须全部经 w.viaRun && twa 门控 (仅 run 侧 worker 喂数)')
+  // 双语新键在位 (T4 键集对等锚另护)
+  for (const k of ['updated_ago', 'live', 'attention_hold', 'attention_reaper',
+                   'attention_auto_off', 'kpi_active_chains', 'kpi_working_workers',
+                   'kpi_pending', 'kpi_hold', 'kpi_done_24h', 'stale_note',
+                   'share_bar_total', 'idle_empty', 'closed_col_tokens', 'r5_launch']) {
     assert(typeof en.dashboard[k] === 'string' && en.dashboard[k] !== '', `en 缺 dashboard.${k}`)
     assert(typeof zh.dashboard[k] === 'string' && zh.dashboard[k] !== '', `zh 缺 dashboard.${k}`)
   }
-  // 6) dist 已随 src 重建 (新词条入包)
+  // 移除键不得残留引用 (§6)
+  assert(!('c3_hold_warn' in en.dashboard) && !('c3_hold_warn' in zh.dashboard),
+    'c3_hold_warn 未删除 (§6 移除清单)')
+  assert(!('chart_total' in en.dashboard) && !('chart_total' in zh.dashboard),
+    'chart_total 未删除 (§6 移除清单)')
+  // dist 已随 src 重建 (新词条入包)
   const dist = read('../dist/index.html')
-  assert(dist.includes('r4_output_label') && dist.includes('最近输出'),
-    'dist 构建产物不含新词条 — dist 未随 #235 改动重建')
+  assert(dist.includes('kpi_active_chains') && dist.includes('进行中的链'),
+    'dist 构建产物不含新词条 — dist 未随重设计重建')
 })
 
 // ── T19 issue #235 纯函数直测 (vm 抽取) ──────────────────────────

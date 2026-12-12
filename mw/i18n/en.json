@@ -126,6 +126,10 @@
   "console.note.first_dispatch_failed": "First card dispatch failed; run auto-closed, re-launchable.",
   "console.note.launch_ok_base": "Run created + all cards registered + first card dispatched. Subsequent cards: after main completes the current one, POST /api/team-work/<run_id>/advance to advance.",
   "console.note.launch_skipped_suffix": " {n} step(s) skipped (include=false); ledger does not record skipped cards — see skipped_steps field for audit.",
+  "console.err.plugin_enabled_bool": "enabled must be a boolean",
+  "console.err.plugin_name_invalid": "Invalid plugin name",
+  "console.err.plugin_unreadable": "Plugin does not exist or its configuration is not readable",
+  "console.note.plugins_get": "Plugins are discovered from the plugins/ directory; enable/disable in the console settings (Plugins section) — start/stop of plugin processes takes effect after a container restart. Config values are written back to each plugin's plugin.json — when they take effect is decided by the plugin itself.",
   "console.note.reaper_diag_intro": "Diagnose the TODO.md scan path for stuck cards; check whether each card will be triggered by reaper.",
   "console.note.reaper_offline_hint": "If reaper_processes is empty → reaper is not running, use POST /api/reaper/reap-once to trigger manually.",
   "console.note.reaper_reap_done": "reap_once finished one round. Check /api/tasks afterward for card state changes.",
@@ -230,5 +234,7 @@
   "schedule.err_gateway_probe": "Gateway status unavailable; cannot start now",
   "schedule.err_countdown_inactive": "No countdown is active; run-now is unavailable",
   "schedule.err_no_pending_task": "No pending task to run",
+  "schedule.err_parallel_limit": "All parallel run slots are occupied; the task is queued and will start when a slot frees up",
+  "schedule.err_workspace_busy": "Another run is active in this workspace; the task is queued and will start when it frees up",
   "schedule.err_session_create_failed": "Failed to create gateway session"
 }

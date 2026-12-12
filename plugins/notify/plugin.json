@@ -1,0 +1,11 @@
+{
+  "name": "notify",
+  "config": {
+    "scan_interval_seconds": 60,
+    "confidence_threshold": 0.6,
+    "llm_model": "",
+    "batch_limit": 20
+  },
+  "depends": [],
+  "start": "start.sh"
+}

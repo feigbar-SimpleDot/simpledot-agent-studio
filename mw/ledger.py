@@ -32,6 +32,42 @@ class SessionAlreadyBoundError(sqlite3.IntegrityError):
             f"session {session_id} 已绑到 run {self.conflicting_run_ids}, "
             f"不能再发起新 run")
 
+
+class ParallelLimitError(sqlite3.IntegrityError):
+    """issue#272 C1: 专属异常,全局并行槽位已满 (Q1/Q3 共享额度)。
+
+    设计动机 (2026-12-10): issue#272 方案A 支持多 ACTIVE run 并行,
+    全局 max_parallel_runs 槽位 (默认 1) 满额时拒绝新 run。用专属异常
+    让 caller 用 isinstance 判别,前端可显示「等待槽位」而非笼统「排队中」。
+
+    继承 sqlite3.IntegrityError 保持向后兼容 (旧 caller 兜底不变)。
+    """
+
+    def __init__(self, current_count, max_parallel):
+        self.current_count = current_count
+        self.max_parallel = max_parallel
+        super().__init__(
+            f"全局并行槽位已满: {current_count}/{max_parallel} "
+            f"(max_parallel_runs={max_parallel})")
+
+
+class WorkspaceBusyError(sqlite3.IntegrityError):
+    """issue#272 C1: 专属异常,同 workspace 已有 ACTIVE run (Q7 空桶单占)。
+
+    设计动机 (2026-12-10): 表达式唯一索引 idx_team_work_workspace_active
+    保证同 workspace 最多一条 ACTIVE (NULL workspace 归空桶, 同时至多 1 个)。
+    应用层护栏抢先检查, DB 层索引兜底 race。用专属异常让 caller isinstance 判别。
+
+    继承 sqlite3.IntegrityError 保持向后兼容。
+    """
+
+    def __init__(self, workspace, conflicting_run_id):
+        self.workspace = workspace
+        self.conflicting_run_id = conflicting_run_id
+        ws_display = workspace if workspace else "<NULL empty bucket>"
+        super().__init__(
+            f"workspace {ws_display} 已有 ACTIVE run: {conflicting_run_id}")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_sessions (
     task_id            TEXT PRIMARY KEY,
@@ -136,9 +172,14 @@ CREATE TABLE IF NOT EXISTS team_work_runs (
     hold_actor          TEXT,
     hold_at             REAL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_team_work_one_active
-    ON team_work_runs(status) WHERE status='ACTIVE';
+-- issue#272 C1 (2026-12-10): 表达式唯一索引在迁移代码中创建 (需检查列是否存在)
+-- 旧库可能没有 project_workspace 列, SCHEMA 中不建索引避免 executescript 失败
 """
+
+# issue #244: HOLD run 的「resume 排队」意图前缀 (编码在 hold_reason 列,
+# 零 schema 变更)。完整格式 'resume_queued|<epoch>|<actor>|<原 hold_reason>',
+# 读写口径见 Ledger.mark_resume_queued / _parse_resume_queued。
+RESUME_QUEUED_PREFIX = "resume_queued|"
 
 
 class Ledger:
@@ -431,10 +472,13 @@ class Ledger:
                             f"#210 迁移行数校验失败: 迁移前 {n_before} 行, "
                             f"迁移后 {n_after} 行 — 回滚, 拒绝半迁移")
                     self.conn.execute("DROP TABLE team_work_runs__old")
+                    # issue#272 C1: 不建新全局索引, 只建表达式索引
+                    # (旧全局索引 idx_team_work_one_active 已弃用)
                     self.conn.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS "
-                        "idx_team_work_one_active "
-                        "ON team_work_runs(status) WHERE status='ACTIVE'")
+                        "idx_team_work_workspace_active "
+                        "ON team_work_runs(COALESCE(project_workspace, '')) "
+                        "WHERE status='ACTIVE'")
                     self.conn.execute(
                         "CREATE INDEX IF NOT EXISTS idx_team_work_status "
                         "ON team_work_runs(status, created_at DESC)")
@@ -533,6 +577,35 @@ class Ledger:
                     raise
                 finally:
                     self.conn.execute("PRAGMA foreign_keys=ON")
+            # issue#272 C1 (2026-12-10): 索引迁移 — DROP 全局 unique → CREATE
+            # 表达式 unique (COALESCE 空桶键)。纯索引替换无表结构变更;
+            # 幂等可重入 (走 ledger 现有 _ensure_schema 风格迁移); 旧 DB 原地升级
+            # 数据零损。SQLite 3.9+ 支持表达式索引, 部署镜像 Python 3.13 自带
+            # sqlite3 版本远超此线。
+            # 迁移顺序: 先 DROP 旧索引 (如果存在), 再 CREATE 新索引。
+            # 门控: 检查 sqlite_master 是否已有新索引, 无则执行迁移。
+            # 注意: 旧库可能没有 project_workspace 列, 必须先检查列是否存在。
+            tw_cols_migration = [r["name"] for r in self.conn.execute(
+                "PRAGMA table_info(team_work_runs)").fetchall()]
+            if "project_workspace" in tw_cols_migration:
+                idx_check = self.conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' "
+                    "AND name='idx_team_work_workspace_active'").fetchone()
+                if not idx_check:
+                    # 旧 DB 升级路径: DROP idx_team_work_one_active (全局 unique)
+                    try:
+                        self.conn.execute(
+                            "DROP INDEX IF EXISTS idx_team_work_one_active")
+                    except sqlite3.Error:
+                        pass  # 索引不存在也没关系, 继续建新索引
+                    
+                    # CREATE 表达式唯一索引 (COALESCE 空桶键, WHERE status='ACTIVE')
+                    self.conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "idx_team_work_workspace_active "
+                        "ON team_work_runs(COALESCE(project_workspace, '')) "
+                        "WHERE status='ACTIVE'")
+            
             if db_version < 6:
                 self.conn.execute("PRAGMA user_version = 6")
             # 索引 schema CREATE 在 SCHEMA 字符串里 CREATE TABLE IF NOT
@@ -1657,27 +1730,51 @@ class Ledger:
         """新建一条 ACTIVE run。
 
         三层防护:
-          1) 应用层 SELECT get_active_team_work() 先看,有则直接 raise
-             IntegrityError —— 给出友好错误(UI 可提示操作员先 close 老 run)。
-          2) DB 层 partial UNIQUE INDEX `idx_team_work_one_active` 兜底 race:
+          1) 应用层 SELECT get_active_team_runs() 先看,有则直接 raise
+             ParallelLimitError (全局满额) / WorkspaceBusyError (同 workspace 占用)
+             —— 给出友好错误(UI 可提示操作员先 close 老 run 或等待槽位)。
+          2) DB 层表达式唯一索引 `idx_team_work_workspace_active` 兜底 race:
              哪怕两个进程同时通过应用层守卫并发 INSERT,第二个也会被 SQLite
-             拒绝,不会产生双 ACTIVE。
+             拒绝,不会产生同 workspace 双 ACTIVE。
           3) Issue#8 (2026-10-13) 一 run 一 session 护栏:本 session_id
              若已作为任何历史 run 的 initiator_session (任意状态), 必须
              raise IntegrityError 由 caller 转 409。报告路由按 initiator
              走, 共值会让运行中报告跨 run 灌进同一上游 session, 上下文
              污染 + 跨 run 误敲门 (生产数据 run f30ad9/e5c5c5 实锤)。
              调用方拿到该异常后应转换提示「请先新建对话再发起」。
-        返回写入后的完整 row dict;若有冲突(双 ACTIVE 或 session 复用)
-        则 raise IntegrityError,由 caller (T2 console) 决定是否转 409。
+
+        issue#272 C1 改造 (2026-12-10): 支持多 ACTIVE run 并行, 全局额度由
+        settings.max_parallel_runs 控制 (C1 阶段尚未由 C3 加入, 读不到时缺省 1)。
+        同 workspace 由表达式唯一索引保证至多一条 ACTIVE (Q7 空桶单占)。
+
+        返回写入后的完整 row dict;若有冲突(全局满额/同 workspace 占用/session 复用)
+        则 raise 专属异常 (ParallelLimitError / WorkspaceBusyError /
+        SessionAlreadyBoundError), 由 caller (T2 console) 决定是否转 409。
         """
+        # issue#272 C1 护栏 1: 全局并行额度判定 (Q1/Q3 共享额度)
+        # 读 settings.max_parallel_runs, C1 阶段该键尚未由 C3 正式加入, 读不到时缺省 1
         try:
-            existing = self.get_active_team_work()
+            from .settings import get_setting
+            max_parallel = get_setting("max_parallel_runs", 1)
         except Exception:
-            existing = None
-        if existing:
-            raise sqlite3.IntegrityError(
-                f"已有 ACTIVE team work: {existing['run_id']}")
+            max_parallel = 1  # C3 未实施前的缺省值 (与 C3 衔接互不阻塞)
+        
+        current_count = self.count_active_runs()
+        if current_count >= max_parallel:
+            raise ParallelLimitError(current_count, max_parallel)
+        
+        # issue#272 C1 护栏 2: 同 workspace 占用判定 (Q7 空桶单占)
+        # 应用层抢先检查, DB 层表达式唯一索引兜底 race
+        ws_key = project_workspace if project_workspace else ""
+        prior_ws = self.conn.execute(
+            "SELECT run_id FROM team_work_runs "
+            "WHERE status='ACTIVE' AND COALESCE(project_workspace, '')=? "
+            "LIMIT 1",
+            (ws_key,)
+        ).fetchone()
+        if prior_ws:
+            raise WorkspaceBusyError(project_workspace, prior_ws["run_id"])
+        
         # Issue#8 守卫 3: 一 run 一 session 护栏 (应用层先 SELECT,
         # DB 层靠 idx_team_work_initiator 索引;DB 不再加 UNIQUE,因为
         # 历史数据中允许同一个 session 跨多 run 我们的回滚更小,只拦
@@ -1778,14 +1875,41 @@ class Ledger:
     def get_active_team_work(self) -> Optional[dict]:
         """取当前唯一一条 ACTIVE run;若没有则返回 None。
 
-        关键: partial UNIQUE INDEX 保证最多一条 ACTIVE,所以 LIMIT 1 只是
-        防御性写法,语义上等价于「第一条」=「唯一一条」。
+        .. deprecated:: 2026-12-10 (issue#272 C1)
+            多 run 并行场景下应使用 :meth:`get_active_team_runs` 返回列表。
+            本方法保留以兼容旧 caller, 语义仍为「第一条 ACTIVE」(LIMIT 1)。
+
+        注意: issue#272 起全局唯一索引已 DROP, 多条 ACTIVE run 可并存
+        (全局至多 max_parallel_runs, 每 workspace 至多 1 条) — LIMIT 1 返回
+        「任一 ACTIVE」(rowid 序), 不再是「唯一一条」; 全集用
+        get_active_team_runs()。
         返回 dict(row) 或 None。
         """
         r = self.conn.execute(
             "SELECT * FROM team_work_runs WHERE status='ACTIVE' LIMIT 1"
         ).fetchone()
         return dict(r) if r else None
+
+    def get_active_team_runs(self) -> list[dict]:
+        """issue#272 C1: 列出所有 ACTIVE run (多 run 并行场景)。
+
+        返回 list[dict], 按 created_at 升序。空列表表示无 ACTIVE run。
+        """
+        rows = self.conn.execute(
+            "SELECT * FROM team_work_runs WHERE status='ACTIVE' "
+            "ORDER BY created_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_active_runs(self) -> int:
+        """issue#272 C1: 统计当前 ACTIVE run 数量 (全局并行额度判定)。
+
+        返回 int, 用于应用层 ParallelLimitError 护栏。
+        """
+        r = self.conn.execute(
+            "SELECT COUNT(*) FROM team_work_runs WHERE status='ACTIVE'"
+        ).fetchone()
+        return r[0] if r else 0
 
     def list_pending_orphan_cards(self, limit: int = 50) -> list[dict]:
         """列出「未结束 + 无 run 归属」的卡 (即孤儿 PENDING)。
@@ -2134,10 +2258,12 @@ class Ledger:
         """
         if not run_id or not task_id:
             return None
+        # issue #245: 过滤必须含 WORKING —— #243 后 launch/advance dispatch
+        # 成功即把当前卡写 WORKING, 不含则完工卡永不收割 (链死锁)。
         return self.conn.execute(
             "SELECT * FROM harvest_contracts "
             "WHERE task_id=? AND team_work_run_id=? "
-            "AND harvest_status IN ('PENDING','ERROR','BLOCKED')",
+            "AND harvest_status IN ('PENDING','WORKING','ERROR','BLOCKED')",
             (task_id, run_id)).fetchone()
 
     def close_team_work(self, run_id, reason: str,
@@ -2249,22 +2375,130 @@ class Ledger:
         """HOLD→ACTIVE: 恢复一条冻结的 run。
 
         条件 UPDATE `WHERE status='HOLD'` (非 HOLD ⇒ 0 行返回 None,
-        端点层区分幂等/409)。并发护栏: partial UNIQUE INDEX
-        `idx_team_work_one_active` 保证全库至多一行 ACTIVE —— 若期间
-        已存在别的 ACTIVE run, UPDATE 直接撞索引抛
-        sqlite3.IntegrityError (端点捕获转 409「已有执行中的 run」)。
+        端点层区分幂等/409)。并发护栏 (issue#272 FIX-CR / CR-1):
+          - 全局槽位: 条件内嵌语句级原子计数 `(SELECT COUNT(*) ...
+            WHERE status='ACTIVE') < ?` — N 从 settings.max_parallel_runs
+            读, 作为参数传入。计数与 UPDATE 在同一条语句内完成
+            (SQLite 写锁内), 无 TOCTOU 窗口; 超限 ⇒ 0 行 ⇒ 端点层保持
+            #244 排队受理语义 (run 保持 HOLD, 不许 409 拒绝)。
+            背景: C1 已把全局唯一索引 idx_team_work_one_active DROP 换成
+            per-workspace 表达式索引, 跨 workspace resume 在 N=1 满槽下
+            不再撞任何索引 ⇒ 必须靠本计数护栏兜底 (否则双 ACTIVE)。
+          - 同 workspace 互斥: 仍由表达式唯一索引 idx_team_work_workspace_active
+            兜底 — 撞索引 ⇒ IntegrityError ⇒ 端点转 #244 排队受理 (不变)。
         hold_* 留痕列不清空 (审计: 上次冻结的原因/人/时刻仍可读)。
-        成功返回 'ACTIVE'。
+        issue #244: 若 hold_reason 带「resume 排队」前缀标记, 恢复生效
+        时剥掉标记、还原原 hold_reason (排队意图已兑现)。
+        成功返回 'ACTIVE'; 超限/非 HOLD/并发下状态已变 ⇒ None。
         """
+        row = self.conn.execute(
+            "SELECT hold_reason FROM team_work_runs WHERE run_id=?",
+            (run_id,)).fetchone()
+        new_reason = row["hold_reason"] if row else None
+        parsed = self._parse_resume_queued(new_reason)
+        if parsed is not None:
+            # 剥前缀: 'resume_queued|<epoch>|<actor>|<原 hold_reason>' → 原值
+            rest = str(new_reason)[len(RESUME_QUEUED_PREFIX):].split("|", 2)
+            new_reason = rest[2] if len(rest) >= 3 and rest[2] else None
+        # issue#272 FIX-CR / CR-1: 读全局槽位上限 (settings 权威源, 缺省 1
+        # 与 create_team_work_run 护栏1同口径)。读失败不阻断 — 缺省 1
+        # 是最保守值 (与零配置串行语义一致)。
         try:
+            from .settings import get_setting
+            max_parallel = int(get_setting("max_parallel_runs", 1))
+        except Exception:
+            max_parallel = 1
+        try:
+            # 语句级原子计数护栏: COUNT 子查询与 UPDATE 同语句, 在 SQLite
+            # 写锁内原子完成 — 计数读与状态写之间无 TOCTOU 窗口。
+            # 超限 (COUNT >= N) ⇒ WHERE 不满足 ⇒ 0 行 ⇒ 返回 None ⇒
+            # 端点层转 #244 排队受理 (run 保持 HOLD)。
             cur = self.conn.execute(
-                "UPDATE team_work_runs SET status='ACTIVE' "
-                "WHERE run_id=? AND status='HOLD'", (run_id,))
+                "UPDATE team_work_runs SET status='ACTIVE', hold_reason=? "
+                "WHERE run_id=? AND status='HOLD' "
+                "AND (SELECT COUNT(*) FROM team_work_runs "
+                "     WHERE status='ACTIVE') < ?",
+                (new_reason, run_id, max_parallel))
             self.conn.commit()
         except sqlite3.IntegrityError:
             self.conn.rollback()
             raise
         return "ACTIVE" if cur.rowcount else None
+
+    # ---- issue #244: resume 排队意图 (复用 hold_reason 列编码, 零 schema) ----
+    # 「排队」意图编码在 hold_reason TEXT 列前缀:
+    #   'resume_queued|<epoch>|<actor>|<原 hold_reason>'
+    # epoch = 登记排队时刻 (float, 排序键 = 先到先恢复); 原 hold_reason 原样
+    # 保留在第 4 段 (可含 '|', split maxsplit=2 还原)。恢复生效时剥掉前缀。
+    # 选择理由: 任务书明令「优先复用现有列, 尽量不动 schema」—— 加列会触发
+    # #215-5 DDL 三处同步, 前缀约定把改动面收敛在 ledger 读写两处。
+
+    @staticmethod
+    def _parse_resume_queued(reason) -> Optional[tuple]:
+        """hold_reason 带排队前缀 ⇒ (queued_epoch, queued_by); 否则 None。"""
+        if not reason or not str(reason).startswith(RESUME_QUEUED_PREFIX):
+            return None
+        rest = str(reason)[len(RESUME_QUEUED_PREFIX):]
+        parts = rest.split("|", 2)
+        try:
+            epoch = float(parts[0])
+        except (ValueError, IndexError):
+            epoch = 0.0
+        return epoch, (parts[1] if len(parts) >= 2 else "")
+
+    def mark_resume_queued(self, run_id, *, actor: str) -> Optional[str]:
+        """给 HOLD run 登记「resume 排队」意图 (issue #244)。
+
+        返回 'queued' 新登记 / 'already' 已在队列 (幂等) / None 非 HOLD
+        或并发下状态已变。条件 UPDATE 带 `NOT LIKE` 守卫, 双写不重复入队。
+        """
+        row = self.conn.execute(
+            "SELECT status, hold_reason FROM team_work_runs WHERE run_id=?",
+            (run_id,)).fetchone()
+        if not row or row["status"] != "HOLD":
+            return None
+        if self._parse_resume_queued(row["hold_reason"]) is not None:
+            return "already"
+        marker = f"{RESUME_QUEUED_PREFIX}{time.time()}|{actor}|"
+        cur = self.conn.execute(
+            "UPDATE team_work_runs SET hold_reason=? "
+            "WHERE run_id=? AND status='HOLD' AND "
+            "(hold_reason IS NULL OR hold_reason NOT LIKE 'resume_queued|%')",
+            (marker + (row["hold_reason"] or ""), run_id))
+        self.conn.commit()
+        return "queued" if cur.rowcount else None
+
+    def list_resume_queued_runs(self) -> list:
+        """全部带排队标记的 HOLD run, 按登记时刻升序 (先到先恢复)。
+
+        每行 dict 附加 resume_queued_at / resume_queued_by 两个解析字段。
+        """
+        rows = self.conn.execute(
+            "SELECT * FROM team_work_runs WHERE status='HOLD' "
+            "AND hold_reason LIKE 'resume_queued|%'").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            parsed = self._parse_resume_queued(r["hold_reason"])
+            d["resume_queued_at"] = parsed[0] if parsed else 0.0
+            d["resume_queued_by"] = parsed[1] if parsed else ""
+            out.append(d)
+        out.sort(key=lambda d: d["resume_queued_at"])
+        return out
+
+    def pop_due_resume_queued_run(self) -> Optional[str]:
+        """无 ACTIVE run 时返回排队最早的 run_id; 有 ACTIVE / 队列空 ⇒ None。
+
+        「唯一 ACTIVE」护栏在语句级兜底 (partial UNIQUE INDEX + 条件
+        UPDATE), 本判据只是快速路径 —— 与并发对手 (close 收口点 / reaper
+        轮询) 竞态时输家自然拿 0 行 / IntegrityError, 无副作用。
+        """
+        if self.conn.execute(
+                "SELECT 1 FROM team_work_runs WHERE status='ACTIVE' "
+                "LIMIT 1").fetchone():
+            return None
+        queued = self.list_resume_queued_runs()
+        return queued[0]["run_id"] if queued else None
 
     def archive_team_work_cards(self, run_id) -> list:
         """close 时调用:把 run 名下所有未结算卡标成 ARCHIVED,返回 task_id 列表。

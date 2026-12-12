@@ -1,15 +1,21 @@
-// issue #210 Z批 守护套件 — hold/resume 操作入口 (当前卡挂起按钮 + 历史 HOLD 行恢复按钮)
+// issue #210 Z批 守护套件 — hold/resume 操作入口 (当前卡挂起按钮 + 恢复入口)
 // (依据 docs/PLAN-Z-20261105.md §2.6 T1-T6 + docs/acceptance-criteria.md AC-Z-*)
+//
+// #244 改判注记: 恢复入口已从 TasksBoardView run 卡移到 ScheduleView (inbox)
+// hold 分组行 (占用时后端排队受理不再 409)。T2/T3/T5 的 resume 面断言随之
+// 改钉新落点 (ScheduleView.resumeRun + hold 行按钮); hold 面断言原样保留。
 //
 // 覆盖:
 //   T1  api.js 含 teamWorkHold/teamWorkResume 封装, URL 模板含 /hold 与
 //       /hold/resume 且 runId 过 encodeURIComponent; api.js 无 /hold 之外的
 //       新端点字符串 (AC-Z-FE-1, 零后端契约红线源码面)。
-//   T2  TasksBoardView 含 askHoldRun/askResumeRun, 且两者内部先 setConfirm(
-//       后 api.teamWorkHold(/api.teamWorkResume( (confirm 包裹顺序, AC-Z-FE-4)。
+//   T2  TasksBoardView 含 askHoldRun 且内部先 setConfirm( 后 api.teamWorkHold(
+//       (confirm 包裹顺序, AC-Z-FE-4); #244: 看板不再含 askResumeRun,
+//       ScheduleView 含 resumeRun 且调 api.teamWorkResume(。
 //   T3  CurrentTaskCard 调用点含 onHold= 且按钮 disabled={holding};
-//       TaskCard 含 run.status === 'HOLD' 门控的 resume 按钮 + disabled={holding}
-//       (AC-Z-FE-3/9 源码面)。
+//       #244: 看板 TaskCard HOLD 分支无 resume 按钮; ScheduleView hold 行
+//       (status==='hold' && task.run_id) 渲染 resumeRun 按钮 (AC-Z-FE-3/9
+//       按 #244 新落点)。
 //   T4  holdResultToast 含 was_already 与 schedule_linkage 消费点 +
 //       startsWith('failed') (AC-Z-FE-7/10 源码面)。
 //   T5  失败分支含 e?.message || 透传 (409 业务文案通道, AC-Z-FE-8 源码面)。
@@ -28,6 +34,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const read = (f) => readFileSync(path.join(here, f), 'utf8')
 const api = read('../src/api.js')
 const board = read('../src/views/TasksBoardView.jsx')
+const sched = read('../src/views/ScheduleView.jsx')
 const zh = JSON.parse(read('../src/i18n/locales/zh-cn.json'))
 const en = JSON.parse(read('../src/i18n/locales/en.json'))
 
@@ -35,9 +42,9 @@ let failed = 0, passed = 0
 function test(n, f) { try { f(); passed++; console.log(`ok - ${n}`) } catch (e) { failed++; console.error(`FAIL - ${n}\n  ${e.message}`) } }
 function assert(c, m) { if (!c) throw new Error(m) }
 
-// 取 askHoldRun / askResumeRun / holdResultToast 函数体
+// 取 askHoldRun / holdResultToast 函数体 (#244: askResumeRun 已移 ScheduleView)
 const holdFn = board.match(/const askHoldRun = [\s\S]*?\n  \}\)/)?.[0] || ''
-const resumeFn = board.match(/const askResumeRun = [\s\S]*?\n  \}\)/)?.[0] || ''
+const resumeFn = sched.match(/const resumeRun = [\s\S]*?\n  \}/)?.[0] || ''
 const toastFn = board.match(/function holdResultToast\([\s\S]*?\n\}/)?.[0] || ''
 
 // ── T1: api.js 两封装 ────────────────────────────────────────────────
@@ -70,12 +77,11 @@ test('T2 askHoldRun 先 setConfirm 后 api.teamWorkHold', () => {
   const iApi = holdFn.indexOf('api.teamWorkHold(')
   assert(iConfirm >= 0 && iApi > iConfirm, 'setConfirm 应先于 api.teamWorkHold (弹窗先行)')
 })
-test('T2 askResumeRun 先 setConfirm 后 api.teamWorkResume', () => {
-  assert(resumeFn.length > 0, 'askResumeRun 未找到')
-  assert(/setConfirm\(\{/.test(resumeFn), 'askResumeRun 应经 setConfirm 二次确认')
-  const iConfirm = resumeFn.indexOf('setConfirm(')
-  const iApi = resumeFn.indexOf('api.teamWorkResume(')
-  assert(iConfirm >= 0 && iApi > iConfirm, 'setConfirm 应先于 api.teamWorkResume (弹窗先行)')
+test('T2 #244: 看板无 askResumeRun; ScheduleView.resumeRun 调 api.teamWorkResume', () => {
+  assert(!/askResumeRun/.test(board), '#244 后 TasksBoardView 不应再含 askResumeRun')
+  assert(!/onResumeRun/.test(board), '#244 后 TasksBoardView 不应再含 onResumeRun')
+  assert(resumeFn.length > 0, 'ScheduleView resumeRun 未找到')
+  assert(/api\.teamWorkResume\(/.test(resumeFn), 'resumeRun 应调 api.teamWorkResume (复用既有端点)')
 })
 
 // ── T3: 按钮落点与防连点 (AC-Z-FE-2/3/9) ────────────────────────────
@@ -84,15 +90,21 @@ test('T3 CurrentTaskCard hold 按钮: onHold= 调用点 + disabled={holding}', (
   assert(/onClick=\{onHold\} disabled=\{holding\}/.test(board),
     'hold 按钮应 disabled={holding} (防连点)')
 })
-test('T3 TaskCard HOLD 分支 resume 按钮 + disabled={holding}', () => {
+test('T3 #244: 看板 HOLD 分支无 resume 按钮; ScheduleView hold 行有 resumeRun 按钮', () => {
   assert(/run\.status === 'HOLD' \?/.test(board), "TaskCard 缺 run.status === 'HOLD' 门控分支")
-  assert(/onClick=\{onResumeRun\} disabled=\{holding\}/.test(board),
-    'resume 按钮应 disabled={holding} (防连点)')
-  // HOLD 分支必须在 !== 'ARCHIVED' 兜底分支之前, 否则 HOLD 行仍只显示归档
+  assert(!/onResumeRun/.test(board), '#244 后看板不应再有 resume 按钮回调')
+  // HOLD 分支必须在 !== 'ARCHIVED' 兜底分支之前 (HOLD 行归档语义不变)
   const iHold = board.indexOf("run.status === 'HOLD'")
   const iArch = board.indexOf("run.status !== 'ARCHIVED'")
   assert(iHold > 0 && iArch > 0 && iHold < iArch,
     `HOLD 分支应在 !== 'ARCHIVED' 兜底分支之前 (hold=${iHold}, archived=${iArch})`)
+  // 新落点: hold 行 (且有 run_id) 渲染 resumeRun 按钮, busy 防连点
+  assert(/task\.status === 'hold' && task\.run_id/.test(sched),
+    "ScheduleView 缺 hold 行 resume 按钮门控 (status==='hold' && task.run_id)")
+  assert(/onClick=\{\(\) => resumeRun\(task\)\}/.test(sched),
+    'hold 行按钮应 onClick 调 resumeRun(task)')
+  assert(/disabled=\{busy !== ''\}[\s\S]{0,120}resumeRun\(task\)/.test(sched),
+    'hold 行 resume 按钮应 busy 防连点')
 })
 
 // ── T4: holdResultToast 三分类 (AC-Z-FE-7/10) ───────────────────────
@@ -105,11 +117,11 @@ test('T4 holdResultToast 消费 was_already + schedule_linkage + startsWith(fail
 })
 
 // ── T5: 409 业务文案透传 (AC-Z-FE-8) ────────────────────────────────
-test('T5 失败分支 e?.message || 透传 (409 业务文案不被 fmtApiError 吞)', () => {
+test('T5 失败分支: hold 仍 e?.message || 透传; #244 resumeRun catch 走 fmtApiError+刷新', () => {
   assert(/t\('tboard\.hold_failed', \{ err: e\?\.message \|\| fmtApiError\(e\) \}\)/.test(holdFn),
     'askHoldRun catch 应 e?.message 优先透传服务端 error')
-  assert(/t\('tboard\.resume_failed', \{ err: e\?\.message \|\| fmtApiError\(e\) \}\)/.test(resumeFn),
-    'askResumeRun catch 应 e?.message 优先透传服务端 error')
+  assert(/fmtApiError\(e, t\)/.test(resumeFn), 'resumeRun catch 应 fmtApiError 三态归因')
+  assert(/refreshTasks\(\)/.test(resumeFn), 'resumeRun 失败后应以服务端为准刷新')
 })
 
 // ── T6: i18n 17 键双语 + 全量键集 diff 为空 (AC-Z-I18N-1) ───────────

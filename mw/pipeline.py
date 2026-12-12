@@ -23,6 +23,7 @@ TODO.md 路径约定 (统一后, 2026-10-03):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -360,8 +361,33 @@ def dispatch(payload: dict, *, registry_path: str, ledger: Ledger,
     # 若进程中途死掉也留有痕迹, 不会静默失踪)。
     from .reaper import write_marker
     base = os.environ.get("MW_HOME", ".")
-    write_marker(base, task_id, started_at=time.time(), workspace=ws,
+    _started_at = time.time()
+    write_marker(base, task_id, started_at=_started_at, workspace=ws,
                 session_id=pre_sid)
+    # issue #242 R-1.3: dispatch 写接手 —— UPDATE 该 run 的 inbox 行
+    # current_worker=profile / takeover_at (与 marker.started_at 同刻) /
+    # current_card_id=task_id。run_id 优先取 payload (launch/advance 必带),
+    # 兜底反查 harvest_contracts.team_work_run_id。best-effort: 失败仅告警
+    # 不阻断派发 (reaper 对账兜底)。
+    try:
+        _run_id = payload.get("run_id")
+        if not _run_id:
+            _hc = ledger.conn.execute(
+                "SELECT team_work_run_id FROM harvest_contracts "
+                "WHERE task_id=?", (task_id,)).fetchone()
+            _run_id = _hc["team_work_run_id"] if _hc else None
+        if _run_id:
+            from . import schedule as _sched
+            if not _sched.ScheduleStore().mark_card_takeover(
+                    _run_id, m.target.profile, _started_at, task_id):
+                logging.getLogger("mw.pipeline").warning(
+                    "#242 dispatch 接手无 inbox run 行可写 run_id=%s "
+                    "task_id=%s (R-1.2 补建行缺失, 对账兜底)",
+                    _run_id, task_id)
+    except Exception:
+        logging.getLogger("mw.pipeline").warning(
+            "#242 dispatch inbox 接手写入失败 task_id=%s (best-effort)",
+            task_id, exc_info=True)
     if pre_sid:
         ledger.upsert_session(task_id, pre_sid, m.target.profile, "api",
                              None, workspace=ws,

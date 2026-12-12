@@ -40,7 +40,11 @@ def _save(sp: Path, payload: dict) -> dict:
 
 
 def test_g1_all_string_keys_reject_int(tmp_path):
-    """§2.2 判据 1: 7 个字符串键传 123 ⇒ ValueError (HTTP 面即 422)。"""
+    """§2.2 判据 1: 全部字符串键传 123 ⇒ ValueError (含 issue 点名的 5 键)。
+
+    notify-plugin 4 键已随插件迁出设置页 (PLUGIN-ARCH s2) ⇒ 7 个
+    (notify_confidence_threshold 本就是 float 键, 刻意不入本集)。
+    """
     assert len(STR_KEYS) == 7
     sp = tmp_path / "settings.json"
     for k in STR_KEYS:

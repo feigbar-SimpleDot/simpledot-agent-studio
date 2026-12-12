@@ -369,12 +369,12 @@ def test_h6_active_run_block_no_session_reused():
                   "session_reused" not in r2
                   or r2.get("session_reused") is False,
                   f"got keys={list(r2.keys())}")
-            check("H6 r2 含 blockers 列表 (引导用户先 close 老 run)",
-                  "blockers" in r2
-                  and isinstance(r2["blockers"], list)
-                  and any(b["kind"] == "active_team_work"
-                          for b in r2["blockers"]),
-                  f"got blockers={r2.get('blockers')!r}")
+            # FIX-D1: 响应形状从 blockers 改为顶层 kind
+            # 旧版: blockers[kind=active_team_work]
+            # 新版: kind=parallel_limit (顶层)
+            check("H6 r2 含结构化 409 kind (引导用户等待槽位释放)",
+                  r2.get("kind") in ("parallel_limit", "workspace_busy"),
+                  f"got kind={r2.get('kind')!r}")
         finally:
             restore()
     finally:

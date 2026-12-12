@@ -8,6 +8,7 @@ import TasksBoardView from './views/TasksBoardView.jsx'
 import WorkersView from './views/WorkersView.jsx'
 import WorkflowsView from './views/WorkflowsView.jsx'
 import CronView from './views/CronView.jsx'
+import FilesView from './views/FilesView.jsx'
 import PixelOfficeView from './views/PixelOfficeView.jsx'
 import SettingsView from './views/SettingsView.jsx'
 import LogoMark from './components/LogoMark.jsx'
@@ -37,6 +38,9 @@ const NAV = [
   // [zh-cn] 任务看板 (run→task 树)。i18n label 取短词。
   { id: 'tasks-board', icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4' },
   { id: 'chat',        icon: 'M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.86 9.86 0 01-4-.8L3 21l1.8-4.2A7.9 7.9 0 013 12c0-4.418 4.03-8 9-8s9 3.582 9 8z' },
+  // PLUGIN-UI D-02 (假设 A2 原样采纳): 文件浏览器独立 TAB, 紧跟 chat (文件与聊天产物
+  // 强相关相邻放置)。icon = 聊天入口按钮 folder 单路径 (ChatView.jsx:1949), 零新图标实体。
+  { id: 'files',       icon: 'M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z' },
   { id: 'workers',     icon: 'M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4' },
   { id: 'workflows',   icon: 'M4 6h16M4 12h16M4 18h7m-7 0l3-3m-3 3l3 3M17 15l2 2 4-4' },
   // 定时任务 (s4 / t_da1c3a64): 时钟图标 (heroicons outline clock),
@@ -54,6 +58,7 @@ const NAV_LABEL_KEYS = {
   'dashboard':   'nav.dashboard',
   'tasks-board': 'nav.tasks_board',
   'chat':        'nav.chat',
+  'files':       'nav.files',
   'workers':     'nav.workers',
   'workflows':   'nav.workflows',
   'cron':        'nav.cron',
@@ -349,6 +354,7 @@ export default function App() {
                 {view === 'workers' && <WorkersView onChanged={pollStatus} onChat={openWorkerChat} />}
                 {view === 'workflows' && <WorkflowsView onChanged={pollStatus} />}
                 {view === 'cron' && <CronView />}
+                {view === 'files' && <FilesView />}
                 {view === 'pixel-office' && pixelEnabled && <PixelOfficeView onNavigate={setView} />}
                 {view === 'settings' && <SettingsView onSaved={(st) => { setWebuiUrl((st?.hermes_webui_url || '').trim()); api.pixelStatus().then((d) => setPixelEnabled(!!d.enabled)).catch(() => {}) }} />}
               </>
@@ -507,6 +513,7 @@ export default function App() {
               {view === 'workers' && <WorkersView onChanged={pollStatus} onChat={openWorkerChat} />}
               {view === 'workflows' && <WorkflowsView onChanged={pollStatus} />}
               {view === 'cron' && <CronView />}
+              {view === 'files' && <FilesView />}
               {view === 'pixel-office' && pixelEnabled && <PixelOfficeView onNavigate={setView} />}
               {view === 'settings' && <SettingsView onSaved={(st) => { setWebuiUrl((st?.hermes_webui_url || '').trim()); api.pixelStatus().then((d) => setPixelEnabled(!!d.enabled)).catch(() => {}) }} />}
             </>

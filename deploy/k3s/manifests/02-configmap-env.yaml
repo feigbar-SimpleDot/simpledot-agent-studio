@@ -1,0 +1,31 @@
+# 02-configmap-env.yaml — 非敏感 env (定稿; env 逐项对齐 deploy/main.compose.yaml)
+# 敏感值走 Secret hermes-keys — 见 secret.example.yaml (示例) 与 k3s_install.sh (真实值, 不入 git)
+# SKILL/SOUL ConfigMap (hermes-skills / hermes-soul) 由 k3s_install.sh 按 LANG 从 repo 生成
+# (kubectl create configmap --from-file, 替代 install.sh §6 的 .runtime-* 暂存), 不在本文件。
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: hermes-env, namespace: hermes-agents }
+data:
+  API_SERVER_ENABLED: "true"
+  API_SERVER_HOST: "0.0.0.0"
+  API_SERVER_CORS_ORIGINS: "*"
+  HERMES_YOLO_MODE: "1"
+  PYTHONPATH: "/opt/mwroot"
+  MW_HOME: "/mw_data"
+  MW_REGISTRY: "/mw_data/registry.json"
+  MW_TASK_DIR_BASE: "/share_workspace/tasks"
+  MW_ALLOWED_WS_PREFIX: "/share_workspace"
+  MW_HERMES_HOME: "/opt/data"
+  MW_KANBAN_DB: "/opt/data/kanban.db"
+  # ★ 要求2 根治点 (评估 §3.4): workflow 迁出代码目录, git pull 不再可能覆盖运行期修改
+  #   (console.py:634-636 钩子已存在, 零代码改动)
+  MW_WORKFLOWS_PATH: "/mw_data/workflows.yaml"
+  MW_WORKFLOWS_CACHE: "/mw_data/_workflows_cache.json"
+  # Q7 拍板: webui / pixel-agents 两个可选嵌入不需要 — 不生成对应挂载与开关
+  HERMES_STREAM_READ_TIMEOUT: "1800"
+  HERMES_LOCAL_STREAM_STALE_TIMEOUT: "1800"
+  # issue #261: 双根白名单 (同 main.compose.yaml), 缺 /opt/data 会禁掉 main 自身工具写 HERMES_HOME
+  HERMES_WRITE_SAFE_ROOT: "/opt/data:/share_workspace"
+  # issue #256: restart drain 超时 (与 main/worker compose 同值); k8s 侧联动
+  #   terminationGracePeriodSeconds=90 (>60s) 见 03-main-deployment.yaml / 04-worker-template.yaml
+  HERMES_RESTART_DRAIN_TIMEOUT: "60"

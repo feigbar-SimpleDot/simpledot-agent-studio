@@ -58,6 +58,9 @@ _PROBE_TTL_S = 3.0
 _PROBE_TIMEOUT_S = 5.0
 # issue #241: gateway 忙读数陈旧豁免阈值 (签名连续不变 ≥ 此值 且 交叉信号无真活 ⇒ 判泄漏)
 _STALE_EXEMPT_S = 900.0
+# issue#272 C4: 设置读取缓存 TTL (秒) —— max_parallel_runs 热生效 ≤ 此值 + 1 tick
+# (报告 §2c: 排期引擎经带缓存 helper 读 settings, 与探活缓存同款, 无需重启)
+_SETTINGS_CACHE_TTL_S = 3.0
 # chat/stream 单连接硬上限 (ARCH-164 §2.2 触发流程 3)
 _STREAM_HARD_CAP_S = 3600
 # issue #206 僵尸 running 兜底阈值: running 行 updated_at 距今超过
@@ -72,7 +75,11 @@ VALID_PRIORITIES = ("urgent", "high", "normal", "low")
 # 按版本行一次性迁移 (版本行 + PRAGMA table_info 双检, 幂等)。
 # issue #210: v3 = schedule_tasks.status CHECK 增 'hold' (run hold 联动:
 # run 置 HOLD 时名下 running 的 inbox 任务同步置 hold, 回队顶走 resume)。
-SCHEMA_VERSION = 3
+# issue #242 R-1: v4 = schedule_tasks 增 3 可空列 current_worker /
+# takeover_at / current_card_id —— run 级 inbox 真相源: 一个 run 对多张卡
+# 是 1:N, run 级复用既有 schedule_tasks 即可 (不新增表)。可空 ALTER,
+# 不动 CHECK / 状态机 / 既有查询; 存量 v3 库由 _migrate_schema_on 幂等迁移。
+SCHEMA_VERSION = 4
 
 # schedule_tasks 建表 DDL 单独成常量: v3 表重建迁移要按同一份定义重建,
 # 与 SCHEMA 单一真相源 (两处定义漂移 = 迁移后 schema 与新建库不一致)。
@@ -95,7 +102,11 @@ CREATE TABLE IF NOT EXISTS schedule_tasks (
     session_id   TEXT,
     run_id       TEXT,
     last_error   TEXT,
-    updated_at   REAL NOT NULL
+    updated_at   REAL NOT NULL,
+    -- issue #242 R-1 (v4): run 级 inbox 真相源三列 (全可空, 队列行不写)
+    current_worker   TEXT,
+    takeover_at      REAL,
+    current_card_id  TEXT
 );
 """
 
@@ -413,6 +424,18 @@ class ScheduleStore:
         # 存量终态行回填: updated_at 是最后一次可用近似完成时刻
         c.execute("UPDATE schedule_tasks SET finished_at=updated_at "
                   "WHERE status IN ('done','cancelled') AND finished_at IS NULL")
+        # ── v4 (#242 R-1): run 级 inbox 真相源 3 可空列 (内容门控, 幂等) ──
+        # 照 v2 ALTER 先例: PRAGMA table_info 双检, 列已在 ⇒ 跳过 ALTER,
+        # 重跑无害。可空列零回填 (队列行不写这三列, 由 launch/dispatch/
+        # 结算三个收口点按需写 run 行)。不动 CHECK / 状态机 / 既有查询。
+        _v4_cols = {r["name"] for r in c.execute(
+            "PRAGMA table_info(schedule_tasks)").fetchall()}
+        for _col, _typ in (("current_worker", "TEXT"),
+                           ("takeover_at", "REAL"),
+                           ("current_card_id", "TEXT")):
+            if _col not in _v4_cols:
+                c.execute(f"ALTER TABLE schedule_tasks "
+                          f"ADD COLUMN {_col} {_typ}")
         c.execute("INSERT INTO schedule_settings(key, value) "
                   "VALUES ('schema_version', ?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -440,6 +463,21 @@ class ScheduleStore:
         try:
             r = c.execute("SELECT * FROM schedule_tasks WHERE id=?",
                           (task_id,)).fetchone()
+            return dict(r) if r else None
+        finally:
+            c.close()
+
+    def get_by_run_id(self, run_id: str) -> dict | None:
+        """按 run_id 取 inbox 行 (issue #242 R-1, run 级真相源读口)。
+
+        同 run 多行时取 updated_at 最新一张 (正常不变式下只有一行,
+        取最新是防御性口径)。只读连接, 零写。
+        """
+        c = self._read_conn()
+        try:
+            r = c.execute("SELECT * FROM schedule_tasks WHERE run_id=? "
+                          "ORDER BY updated_at DESC LIMIT 1",
+                          (run_id,)).fetchone()
             return dict(r) if r else None
         finally:
             c.close()
@@ -505,6 +543,82 @@ class ScheduleStore:
         try:
             return c.execute("SELECT 1 FROM schedule_tasks "
                              "WHERE status='pending' LIMIT 1").fetchone() is not None
+        finally:
+            c.close()
+
+    # ── run 级 inbox 真相源写口 (issue #242 R-1) ─────────────────────
+    # 三个收口点各对应一个方法: launch 补建行 / dispatch 写接手 / 结算清卡。
+    # 全部 best-effort 语义由调用方保证 (失败仅告警, 不阻断主流程)。
+    def ensure_run_row(self, run_id: str, session_id: str,
+                       title: str = "", detail: str = "") -> str:
+        """launch 补建行 (R-1.2): run 无 inbox 行 ⇒ 补建 status='running'
+        且 run_id 回填的行; 已有行 (经 inbox 队列发起的链: 队列行
+        session_id == 发起 session) ⇒ 只回填 run_id。
+
+        满足 issue 口径「只要发起了 team work, 就必然进入 inbox 库」。
+        返回 'created' / 'backfilled' / 'exists'。
+        """
+        now = time.time()
+        c = self._write_conn()
+        try:
+            r = c.execute("SELECT id FROM schedule_tasks WHERE run_id=? "
+                          "LIMIT 1", (run_id,)).fetchone()
+            if r:
+                return "exists"
+            # 已有行判据: 队列发起的链, 队列行 session_id 即发起 session
+            # (与 _observe_running 的 session_id→run 回填同源)。只认非终态行,
+            # 已终结的历史行 session_id 复用不得误挂。
+            r = c.execute(
+                "SELECT id FROM schedule_tasks "
+                "WHERE session_id=? AND run_id IS NULL "
+                "AND status IN ('pending','running','hold','paused') "
+                "ORDER BY added_at DESC LIMIT 1", (session_id,)).fetchone()
+            if r:
+                c.execute("UPDATE schedule_tasks SET run_id=?, updated_at=? "
+                          "WHERE id=?", (run_id, now, r["id"]))
+                c.commit()
+                return "backfilled"
+            tid = uuid.uuid4().hex[:16]
+            _title = (title or "").strip() or make_title(detail)
+            c.execute(
+                "INSERT INTO schedule_tasks(id, title, detail, priority, "
+                "status, added_at, added_by, workflow, workspace, "
+                "session_id, run_id, updated_at) "
+                "VALUES(?,?,?, 'normal', 'running', ?, '', 'auto', '', ?,?,?)",
+                (tid, _title, detail or _title, now,
+                 session_id or None, run_id, now))
+            c.commit()
+            return "created"
+        finally:
+            c.close()
+
+    def mark_card_takeover(self, run_id: str, worker: str,
+                           takeover_at: float, card_id: str) -> bool:
+        """dispatch 写接手 (R-1.3): UPDATE 该 run 的 inbox 行
+        current_worker=profile / takeover_at (与 marker.started_at 同刻) /
+        current_card_id=task_id。run 无 inbox 行 ⇒ False (调用方不阻断,
+        reaper 对账兜底)。"""
+        c = self._write_conn()
+        try:
+            cur = c.execute(
+                "UPDATE schedule_tasks SET current_worker=?, takeover_at=?, "
+                "current_card_id=?, updated_at=? WHERE run_id=?",
+                (worker, takeover_at, card_id, time.time(), run_id))
+            c.commit()
+            return cur.rowcount > 0
+        finally:
+            c.close()
+
+    def clear_current_card(self, run_id: str) -> bool:
+        """结算清卡 (R-1.4): 当前卡结算后清该 run 行的 current_card_id
+        (takeover_at 保留至下次 dispatch 覆盖)。run 无行 ⇒ False。"""
+        c = self._write_conn()
+        try:
+            cur = c.execute(
+                "UPDATE schedule_tasks SET current_card_id=NULL, "
+                "updated_at=? WHERE run_id=?", (time.time(), run_id))
+            c.commit()
+            return cur.rowcount > 0
         finally:
             c.close()
 
@@ -810,17 +924,97 @@ class ScheduleEngine:
         # 同生同灭, 同一把锁读写) —— 归零触发的是持有者而非归零瞬间的队首
         # (OQ-3/AC-Q197-10③)。至多一个倒计时 ⇒ 不变式 I2 天然成立
         # (单槽结构, AC-Q197-12)。
+        # issue#272 C4 (Q5): 单槽结构保留 —— 归零一次 fire 一个, 下一轮
+        # tick 立即给顺位合格者重起完整表 (不填满是)。
         self.countdown_task_id: str | None = None
         self._probe_cache: tuple[float, tuple[bool, str | None] | None] = (0.0, None)
         # issue #241: busy 签名冻结跟踪 (仅 _gateway_free 单点读写; ticker/run_now 均经此)
         self._busy_sig: tuple | None = None
         self._busy_since: float = 0.0
         self._stale_exempt_logged: bool = False
+        # issue#272 C4: settings 读取缓存 (max_parallel_runs 热生效, 报告 §2c)
+        self._settings_cache: tuple[float, int] = (0.0, 1)
         # issue #206: 僵尸 running 告警去重 (键 = (task_id, updated_at),
         # 同一行同一时刻只告警一次, 不刷屏)
         self._zombie_warned: set = set()
         self._thread: threading.Thread | None = None
         self._wake = threading.Event()      # evaluate_now 提前唤醒 ticker
+
+    # ── issue#272 C4: 槽位口径 (Q1/Q2/Q3) ──
+    def max_parallel_runs(self) -> int:
+        """全局并行额度 N (settings.max_parallel_runs, 3s 缓存热生效)。
+
+        Q1: 默认 1 = 现状语义零变化; Q3: 收件箱自动链与手工 launch 共享
+        同一 N 总额度 (不设第二配置键 —— 本函数即唯一读口)。
+        读取异常 ⇒ 缺省 1 (fail-safe 向现状收敛)。
+        """
+        now = time.monotonic()
+        ts, val = self._settings_cache
+        if now - ts < _SETTINGS_CACHE_TTL_S:
+            return val
+        try:
+            from .settings import get_setting
+            n = int(get_setting("max_parallel_runs", 1))
+        except Exception:
+            n = 1
+        if n < 1:
+            n = 1
+        self._settings_cache = (now, n)
+        return n
+
+    def slots_used(self) -> int:
+        """当前占用的并行槽位数 = ACTIVE run 计数 + inbox running 行数。
+
+        口径说明: inbox running 行在 run 行生成前也占一个槽 (与 busy_reason
+        第一判据同源 —— take_pending 置位即占, _observe_running 收敛释放),
+        ACTIVE run 行覆盖「已建 run」阶段。两者取**较大值**而非相加:
+        同一任务在 inbox 与 ledger 两阶段是同一槽位的前后身, 相加会双计。
+        Q2: HOLD run 不占槽 (status≠'ACTIVE' 天然不计)。
+        """
+        n_runs = 0
+        try:
+            rows = _ro_query(self.ledger_db,
+                             "SELECT COUNT(*) AS c FROM team_work_runs "
+                             "WHERE status='ACTIVE'")
+            n_runs = int(rows[0]["c"]) if rows else 0
+        except Exception:
+            n_runs = 0
+        n_running = len(self.store.list_by_status("running"))
+        return max(n_runs, n_running)
+
+    def active_run_workspaces(self) -> set:
+        """全部 ACTIVE run 的 workspace 集合 (COALESCE 空桶口径, Q7)。
+
+        NULL/空 workspace 归空桶 '' —— 同时至多 1 个 (与 C1 表达式唯一索引
+        idx_team_work_workspace_active 同口径, ledger.py:604)。
+        """
+        rows = _ro_query(self.ledger_db,
+                         "SELECT COALESCE(project_workspace, '') AS ws "
+                         "FROM team_work_runs WHERE status='ACTIVE'")
+        return {r["ws"] for r in rows}
+
+    def eligible_pending(self) -> list[dict]:
+        """队首资格过滤 (issue#272 C4 范围 2): pending 行按 added_at ASC,
+        跳过 workspace 已被其他 ACTIVE run 占用的行, 返回合格行列表。
+
+        Q7: 空桶 '' 同判 —— workspace 为空的 pending 行在空桶被占时跳过。
+        全部不可派 ⇒ 返回空列表 (调用方不起表/撤表, 排队而非丢弃)。
+        """
+        c = self.store._read_conn()
+        try:
+            rows = c.execute(
+                "SELECT * FROM schedule_tasks WHERE status='pending' "
+                "ORDER BY added_at ASC").fetchall()
+        finally:
+            c.close()
+        occupied = self.active_run_workspaces()
+        return [dict(r) for r in rows
+                if (r["workspace"] or "") not in occupied]
+
+    def eligible_head(self) -> dict | None:
+        """队首合格任务 (资格过滤后的第一个); 无合格行 ⇒ None。"""
+        elig = self.eligible_pending()
+        return elig[0] if elig else None
 
     # ── 对外接口 (ARCH-164 §2.1) ──
     def start(self) -> None:
@@ -878,10 +1072,16 @@ class ScheduleEngine:
                   "next_task_id": holder["id"] if holder else None,
                   "next_task_title": holder["title"] if holder else None}
         running = self.store.list_by_status("running")
+        n = self.max_parallel_runs()
+        used = self.slots_used()
         return {"auto_execute": self.store.get_auto_execute(),
                 "countdown": cd,
                 "busy_reason": self._busy_reason(),
-                "running_task_id": running[0]["id"] if running else None}
+                "running_task_id": running[0]["id"] if running else None,
+                # issue#272 C4: 槽位观测键 (Q6 UI 透传「等待槽位」文案;
+                # C3 设置的「槽位 used/max」展示由此供数)
+                "slots_used": used,
+                "slots_max": n}
 
     def run_now(self) -> tuple[bool, str]:
         """立即执行 (AC-6.x/A11): 锁内复查全部条件 (含倒计时必须 active),
@@ -923,32 +1123,55 @@ class ScheduleEngine:
 
     # ── 执行条件 C(t) (ARCH-164 §2.2) ──
     def _busy_reason(self) -> str | None:
-        """占用原因: inbox 进行中任务 / Team Work ACTIVE run / gateway 忙 /
-        探活不可用 (fail-closed: 探活失败按"有 run"处理, 宁可等待不可抢跑)。
+        """占用原因 (issue#272 C4 槽位化): 四态 + 新态 parallel_limit。
 
-        issue #206: 第一判据 = inbox 有进行中任务
-        (schedule_tasks.status='running' 非空 ⇒ 'inbox_running')。
-        任务刚交付 main、卡片未生成 ⇒ ledger 无 run 行, _has_active_run
-        盲区; inbox 行 running 覆盖「已交付未建卡」全程 (take_pending 置位
-        → _observe_running 收敛)。用户裁决: 判据以「有进行中任务」为准,
-        不再以是否有 run 为判断依据; _has_active_run 保留作第二判据
-        (「或」叠加, 覆盖非 inbox 发起的 run, 防双跑)。"""
-        if self.store.list_by_status("running"):
-            return "inbox_running"
-        if self._has_active_run():
-            return "active_run"
+        判定序 (槽位语义, N = max_parallel_runs):
+          1. N>1 且 slots_used ≥ N ⇒ 'parallel_limit' (Q6: 满额排队, 与
+             inbox_running/active_run/gateway_busy 显式区分, UI 透传);
+          2. N=1 且 inbox 有 running 行 ⇒ 'inbox_running' (现状语义,
+             issue #206 判据保留);
+          3. N=1 且 ledger 有 ACTIVE run ⇒ 'active_run' (现状语义);
+          4. N>1 且槽位未满 ⇒ 不挡 (None) —— inbox running 行 / ACTIVE run
+             都不单独挡排期, 资格过滤 (_condition_ok 的 eligible_head)
+             决定能否派其他 ws 的任务;
+          5. gateway 探活忙 / 不可用 ⇒ 'gateway_busy' / 'gateway_probe_unavailable'。
+
+        N=1 回归 (验收判据「busy_reason 判定与现状一致」): parallel_limit
+        只在 N>1 时出现; N=1 时 running/ACTIVE run 仍归因 inbox_running/
+        active_run (与现状逐字一致)。N>1 时 active_run/inbox_running
+        不再单独挡排期 (槽位未满即允许派其他 ws), 只有满额才 parallel_limit。
+
+        fail-closed 红线保留: 探活失败按「有 run」处理, 宁可等待不可抢跑。
+        """
+        n = self.max_parallel_runs()
+        used = self.slots_used()
+        if n > 1:
+            # N>1: 槽位语义 —— 满额才挡, 未满不挡 (资格过滤决定能否派)
+            if used >= n:
+                return "parallel_limit"
+        else:
+            # N=1: 现状语义 (逐字一致)
+            if self.store.list_by_status("running"):
+                return "inbox_running"
+            if self._has_active_run():
+                return "active_run"
         free, reason = self._gateway_free()
         if not free:
             return reason or "gateway_probe_unavailable"
         return None
 
     def _condition_ok(self) -> tuple[bool, str | None]:
-        """C(t) = 自动执行开 ∧ 有 pending ∧ 无进行中 run (含探活)。
+        """C(t) = 自动执行开 ∧ 有合格 pending ∧ 槽位未满 ∧ gateway 不忙。
         返回 (是否满足, busy_reason)。
 
         issue #179: 无 pending 时返回 'no_pending' (而非 None) ⇒ 该拒绝码
         经 _RUN_NOW_ERRORS 映射到 schedule.err_no_pending_task, 不再落
         泛化文案 '当前状态不允许该操作'。
+
+        issue#272 C4: 「有 pending」升级为「有**合格** pending」——
+        队首 workspace 被其他 ACTIVE run 占用时顺位下移找下一个合格任务
+        (Q7 空桶口径同判); 全部不合格 (但 has_pending 为真) ⇒ 排队语义,
+        reason='workspace_busy' (与满额 parallel_limit 显式区分, Q6)。
 
         ⚠ 消费方口径不变: _tick / _fire_due 只取 ok (丢弃 reason) ⇒ 倒计时
         起表/撤表与归零触发语义零影响 (AC-179-3: 409 状态码不变)。
@@ -960,6 +1183,9 @@ class ScheduleEngine:
         reason = self._busy_reason()
         if reason is not None:
             return False, reason
+        # 槽位有余量 ⇒ 队首资格过滤 (workspace 占用顺位下移)
+        if self.eligible_head() is None:
+            return False, "workspace_busy"
         return True, None
 
     def _has_active_run(self) -> bool:
@@ -985,7 +1211,15 @@ class ScheduleEngine:
             return None
 
     def _gateway_busy_is_stale(self, busy_sig: tuple, data: dict) -> bool:
-        """issue #241 陈旧豁免判定 (签名冻结 + S1/S2/S4 交叉验证), 见 FIX-PLAN §②。"""
+        """issue #241 陈旧豁免判定 (签名冻结 + S1/S2/S4 交叉验证), 见 FIX-PLAN §②。
+
+        issue#272 C4 (Q9): main 自身 run turn 豁免签名 —— gateway 探活保留,
+        但 busy 读数**完全由 main 自身 session 的活跃 turn 租约解释**时
+        (active_agents == main turn 租约数, 且无其它后台真活), 排期不再被
+        gateway_busy 恒挡 (§4.4 吞吐假死: 多 run 并行后 main 长期
+        active_agents>0 是常态而非泄漏)。复用 #241 的签名冻结纪律:
+        豁免同样要求读数冻结 ≥ _STALE_EXEMPT_S 才放行, 冻结期内维持判忙。
+        """
         # S3: 签名冻结时长 (调用方已维护 _busy_sig/_busy_since)
         if time.monotonic() - self._busy_since < _STALE_EXEMPT_S:
             return False
@@ -1002,6 +1236,63 @@ class ScheduleEngine:
         if self._live_turn_lease_count() != 0:
             return False
         return True
+
+    def _main_turn_exempt(self, busy_sig: tuple, data: dict) -> bool:
+        """issue#272 C4 (Q9): main 自身 run turn 豁免签名 (复用 #241 陈旧豁免纪律)。
+
+        判据 (合取, 缺一保守判忙):
+          E1 忙读数冻结 ≥ _STALE_EXEMPT_S (调用方维护 _busy_sig/_busy_since);
+          E2 无其它后台真活: readiness.background_queues 的
+             active_api_runs / active_delegations / process_completions 全 0
+             (缺 readiness 结构 ⇒ 保守不豁免);
+          E3 state.db 存在活跃 turn 租约, 且**全部**属于 main 自身 session
+             (conversation_id 以 'agent:main' 命名空间开头 —— 默认 profile 的
+             session key 前缀, gateway/session.py `_session_key_namespace` 先例)。
+             租约数未知 (None) ⇒ 不豁免; 零租约 ⇒ 不豁免 (那是 #241 泄漏豁免
+             的领地, 不在此重复放行)。
+
+        语义: main gateway 长期 active_agents>0 但忙完全由 main 自己的 run
+        turn 解释时, 排期不被 gateway_busy 挡 (§4.4 吞吐假死)。真实 worker
+        turn / cron / delegation 在场 ⇒ E3 或 E2 拦下, 维持判忙。
+        """
+        # E1: 签名冻结时长
+        if time.monotonic() - self._busy_since < _STALE_EXEMPT_S:
+            return False
+        # E2: 无其它后台真活 (readiness 结构缺失 ⇒ 保守)
+        bq = ((data.get("readiness") or {}).get("checks") or {}).get("background_queues")
+        if not isinstance(bq, dict):
+            return False
+        if (int(bq.get("active_api_runs") or 0)
+                or int(bq.get("active_delegations") or 0)
+                or int(bq.get("process_completions") or 0)):
+            return False
+        # E3: 活跃租约全部属于 main 自身 session
+        try:
+            leases = self._live_main_turn_leases()
+        except Exception:
+            leases = None
+        if not leases:            # None(未知) / 0(无租约) ⇒ 不豁免
+            return False
+        return all(str(cid).startswith("agent:main") for cid, _holder in leases)
+
+    def _live_main_turn_leases(self) -> list[tuple[str, str]] | None:
+        """state.db session_turn_leases 活跃租约 (conversation_id, holder) 列表。
+
+        任何异常 ⇒ None (保守: 未知 ≠ 无)。home 口径与 _live_turn_lease_count
+        同款 (MW_HERMES_HOME 兜底 /opt/data)。
+        """
+        db = os.path.join(os.environ.get("MW_HERMES_HOME", "/opt/data"), "state.db")
+        try:
+            c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = c.execute(
+                    "SELECT conversation_id, holder FROM session_turn_leases "
+                    "WHERE expires_at > ?", (time.time(),)).fetchall()
+                return [(r[0], r[1]) for r in rows]
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return None
 
     def _gateway_free(self) -> tuple[bool, str | None]:
         """gateway 探活 (A9): GET /health/detailed 的 gateway_busy==False
@@ -1054,6 +1345,15 @@ class ScheduleEngine:
                                     "(turn租约/api_runs签名/delegations)均无活跃工作, "
                                     "按泄漏豁免放行: %s", _STALE_EXEMPT_S, sig)
                     val = (True, None)
+                elif self._main_turn_exempt(sig, data):
+                    # issue#272 C4 (Q9): main 自身 run turn 豁免 —— busy 完全由
+                    # main session 的活跃 turn 租约解释 ⇒ 排期不被 gateway_busy 恒挡
+                    if not self._stale_exempt_logged:
+                        self._stale_exempt_logged = True
+                        log.info("issue#272 C4: gateway busy 读数冻结 ≥%.0fs 且活跃"
+                                 "turn 租约全部属于 main 自身 session, 按 main-turn "
+                                 "豁免放行: %s", _STALE_EXEMPT_S, sig)
+                    val = (True, None)
                 else:
                     # 三态归因 (issue #181) 原语义保留
                     val = (False, "gateway_busy")
@@ -1078,7 +1378,8 @@ class ScheduleEngine:
     def _tick(self) -> None:
         # 1. 观察 running 任务: 回填 run_id; run 关闭 ⇒ 转 done (AC-5.4/8.5)
         self._observe_running()
-        # 2/3. 起表 / 撤表 (issue #197: 倒计时绑定持有者)
+        # 2/3. 起表 / 撤表 (issue #197: 倒计时绑定持有者;
+        # issue#272 C4: 持有者 = 队首**合格**任务, workspace 占用顺位下移)
         ok, _reason = self._condition_ok()
         due = False
         now = self.clock()
@@ -1095,19 +1396,20 @@ class ScheduleEngine:
                     self.countdown_task_id = None
                     # 同轮重评: 条件仍满足 ⇒ 顺位继承者起完整新表
                     if ok:
-                        head = self.store.head_pending()
+                        head = self.eligible_head()
                         if head is not None:
                             self.countdown_ends_at = now + self.countdown_s
                             self.countdown_task_id = head["id"]
                 elif now >= self.countdown_ends_at:
                     due = True
             elif ok:
-                # 起表 (AC-5.5): 持有者 = 队首 (创建最早者)
-                head = self.store.head_pending()
+                # 起表 (AC-5.5): 持有者 = 队首合格任务 (创建最早且 workspace 未被占)
+                head = self.eligible_head()
                 if head is not None:
                     self.countdown_ends_at = now + self.countdown_s
                     self.countdown_task_id = head["id"]
-        # 4. 归零: 重新全量复查后触发 (AC-5.3)
+        # 4. 归零: 重新全量复查后触发 (AC-5.3; issue#272 C4 Q5: 一次 fire
+        # 一个 + 下一轮 tick 立即给顺位合格者重起完整表 —— 单槽结构保留)
         if due:
             self._fire_due()
 
@@ -1445,6 +1747,9 @@ _RUN_NOW_ERRORS = {
     "gateway_probe_unavailable": "schedule.err_gateway_probe",
     "countdown_inactive": "schedule.err_countdown_inactive",
     "no_pending": "schedule.err_no_pending_task",
+    # issue#272 C4: 槽位化新拒绝码 (Q6 显式区分满额排队 / workspace 占用)
+    "parallel_limit": "schedule.err_parallel_limit",
+    "workspace_busy": "schedule.err_workspace_busy",
 }
 
 

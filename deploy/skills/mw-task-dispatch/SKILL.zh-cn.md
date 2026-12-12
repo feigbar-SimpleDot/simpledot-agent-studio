@@ -82,7 +82,7 @@ launch 响应：
   `api_<时间戳>_<8hex>`），或从控制台会话列表复制。
 - **绝不能留空**——留空 worker 报告无处投递，你会"失联"。
 
-### 推进下一张卡（严格串行的关键）
+### 推进下一张卡（run 内严格串行的关键）
 
 当前卡结算（你 `hermes kanban complete` 且 ledger 里 `current_card_id` 已清）后：
 
@@ -94,7 +94,7 @@ curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/advance \
 ```
 
 advance 会：校验上一张已结算（`current_card_id` 为 NULL）→ 占槽 → 派 worker。
-上一张没结算就 advance → **409 拒**（串行铁律，防并行施工）。
+上一张没结算就 advance → **409 拒**（**run 内**串行铁律，防并行施工）。
 
 ### 中途追加卡片（回流场景：审查打回建修复卡 / 复审卡）
 
@@ -113,7 +113,7 @@ curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/cards \
 ```
 
 - 前置照旧：卡先 `hermes kanban create`，本端点**只登记，不占槽，不派发**。
-- 登记后照常走 `advance` 逐张派（严格串行不变）。
+- 登记后照常走 `advance` 逐张派（run 内严格串行不变）。
 - 追加卡自动继承 run 的 `project_workspace`（产物根），required_files 不会
   错落到 task 目录。
 - 幂等：重复登记同一张卡不重复计数；一张卡不能挂两个 run。
@@ -125,7 +125,9 @@ curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/cards \
 `POST /api/team-work/<run_id>/hold` 冻结本链（worker 进程不被杀，
 `current_card_id` 不动；本链的 inbox 任务同步置 `hold`，下一个 inbox
 任务照常起倒计时）。用户要求恢复时
-`POST /api/team-work/<run_id>/hold/resume` 解冻（已有另一条 ACTIVE run ⇒ 409）。
+`POST /api/team-work/<run_id>/hold/resume` 解冻 — 槽位满时恢复**排队受理
+而非拒绝**（HTTP 200 + `queued:true`，run 保持 HOLD，全部 ACTIVE run
+收口后自动恢复回队顶 — #244 语义，旧「409 已有执行中的 run」口径已作废）。
 
 ```bash
 curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/hold \
@@ -142,8 +144,11 @@ curl -s -X POST http://127.0.0.1:8700/api/team-work/<run_id>/hold/resume \
 - **触发时机**: 仅当用户在 main 对话中明确要求暂停/挂起/冻结当前链时 hold；
   用户明确要求恢复时 resume。main 不得无用户指令自行 hold。
 - **hold 后行为**: 不再 advance、不再派发；敲门/通知先查 run 状态，HOLD 即不处理不 resume。
-- **错误处置**: 409「已有执行中的 run」→ 如实转告用户并等待用户决定，main
-  不得自动 close 别的 run 腾位；404 → 核对 run_id；幂等成功（`was_already:true`）→ 正常回执。
+- **错误处置**: resume 超限不再 409 — **排队受理** (HTTP 200 + `queued:true`,
+  run 保持 HOLD, 全部 ACTIVE run 收口后自动恢复回队顶; #244 语义, 旧
+  「409 已有执行中的 run」口径已作废)。409 仅见于未知/终态 run 或状态
+  并发变更 → 如实转告用户并等待用户决定, main 不得自动 close 别的 run
+  腾位; 404 → 核对 run_id; 幂等成功 (`was_already:true`) → 正常回执。
 - **回执**: hold/resume 调用后必须向用户回执结果（成功/失败原因），不留黑盒。
 - **边界重申**: hold ≠ 放弃（放弃走 close/archive）；hold 不杀 worker 进程、不动 current_card_id。
 - **排期联动**: 响应里 `schedule_linkage:"failed: …"` 表示 run 冻结已成功但
@@ -197,10 +202,15 @@ typo/文档改动跳过 testing。`workflows.yaml` 的 `skip_when` 列表是给�
 
 ### 护栏（launch 内置，你不用自己判）
 
-- **已有 ACTIVE run → 409**：一次只能一个 Team Work。先 close 老的
-  （`POST /api/team-work/<run_id>/close`）再 launch。
+- **槽位护栏（issue #272）**：全平台至多 `max_parallel_runs`（设置项，int 1..8，默认 1）条
+  ACTIVE run，每 workspace 至多 1 条（NULL workspace 归「空桶」）。满槽 launch 返结构化 409：
+  顶层 `kind=parallel_limit`（伴随 `current_count`/`max_parallel`）或 `kind=workspace_busy`
+  （伴随 `workspace`/`conflicting_run_id`）— 如实转达用户，绝不绕行。（端点契约：launch 恒
+  HTTP 200，错误码在 body `code` 字段透传。）
 - **第一张派发失败 → 自动回滚**：run 自动 close + 卡归档，不留半截 ACTIVE，可重 launch。
-- **DB 层 partial unique index 兜底**：并发 race 也只有一个 ACTIVE run 能落库。
+- **DB 每 workspace 唯一索引兜底**：每 workspace 至多一条 ACTIVE run 能落库（表达式唯一索引
+  `idx_team_work_workspace_active`，issue #272 C1 — 旧全局单 ACTIVE 索引已 DROP）；竞态输家
+  得结构化 409（`workspace_busy`）。
 
 ## 铁律
 
@@ -208,8 +218,9 @@ typo/文档改动跳过 testing。`workflows.yaml` 的 `skip_when` 列表是给�
 2. **下发走 launch，不走 CLI。** launch 那一刻 run 进 ledger，面板可见、reaper 纳入。
    `mw.cli dispatch` 是 legacy 单任务路径，不写 `team_work_runs`，在 Team Work
    体系里是**孤儿**：面板看不到、reaper 不结算、报告不会回来。
-3. **严格串行。** launch 只派第一张；后续每张卡在你 complete 上一张后走 advance。
-   绝不并行派多张（会重复施工、状态打架）。
+3. **run 内严格串行。** launch 只派第一张；后续每张卡在你 complete 上一张后走 advance。
+   单条 run 内绝不并行派多张（会重复施工、状态打架）— 跨 run 允许至多 `max_parallel_runs`
+   条并行（issue #272，见上方槽位护栏）。
 4. **不要替 worker 向用户索要秘密信息。** worker 缺信息会自己写
    `.clarify.json`，问题会经 reaper 唤醒你，你回答后同会话续作。
 5. **失败不自动重试。** blocked 任务等你处理，绝不重新下发（防重复施工）。
@@ -278,7 +289,8 @@ launch 之后，reaper 每 15s 轮询 worker 写的 `TODO.md`
 `exit_code=0` 不能当结算信号（那是 `POST /chat` 的 HTTP 返回值，
 不是 worker 退出事件；worker hermes session 长驻 idle，没有"退出"概念）。
 
-⚠️ **reaper 只扫当前 ACTIVE run 下的卡**（单任务串行铁律）。没走 launch 的卡
+⚠️ **reaper 扫每条 ACTIVE run 下的卡**（issue #272 C5 起逐 run 结算；卡级串行铁律仍约束
+每条 run 内部）。没走 launch 的卡
 （无 `team_work_run_id`）reaper 直接 SKIP，永不结算——这就是必须走 launch 的原因。
 
 ## 查看结果 + 推进
@@ -287,7 +299,7 @@ worker 完成后 harvest 只写账本报告（**不改 kanban**），reaper 通�
 唤醒你的 session。你读 `worker_report` 的 verdict 自己决策：
 
 - `COMPLETE` → 你调 `hermes kanban complete <task_id>` 结算，然后
-  `POST /api/team-work/<run_id>/advance` 推进下一张（严格串行）
+  `POST /api/team-work/<run_id>/advance` 推进下一张（run 内严格串行）
 - `NEED_CLARIFICATION` → 回答后 `mw resume --task <id> --instruction "..."`
 - `FAILED` → 改方向 / 换 worker / 建后续 card / 放弃
   （worker 自报做不到，或平台超时收尸；看 `worker_report.why` 区分）

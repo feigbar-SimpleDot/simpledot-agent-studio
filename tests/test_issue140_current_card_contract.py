@@ -5,12 +5,20 @@
 test_team_work_reaper 全绿 (60 用例) ⇒「WAITING 卡不可被结算」这条红线
 **只靠审查纪律守护, 没有机器拦**。
 
-本文件用**真实 Ledger 实例** (非桩) 逐 harvest_status 实测, 把 IN 集合
-= {PENDING, ERROR, BLOCKED} 钉死 (口径 = docs/PLAN-I-20261029.md §2.2):
+本文件用**真实 Ledger 实例** (非桩) 逐 harvest_status 实测, 把
+WAITING / NEED_CLARIFICATION / HARVESTED / CANCELLED / ARCHIVED 五态
+**不命中**结算 IN 子句钉死 (IN 集合实态 = {PENDING, WORKING, ERROR,
+BLOCKED}, issue #245 修复后 4 元; 口径 = docs/PLAN-I-20261029.md §2.2
++ issue #245 修复):
   * 正向对照先立 (防「查不到任何行」导致测试恒绿);
   * 状态一律经 update_worker_state 的**合法迁移 + actor 白名单**设置,
     顺带证明该状态在真实状态机里可达;
   * 跨 run 隔离 + 空参守卫, 排除「碰巧查不到」。
+
+★ 反向红线分工 (issue #245): 「WORKING **必须**命中结算面」由
+  tests/test_issue245_working_filter.py 守护 (MV-245-A 变异反证)。本文件
+  枚举不含 WORKING、不覆盖该红线 —— 两条守护合起来钉住同一个 IN 子句:
+  issue140 钉「WAITING 等五态不可结算」, issue245 钉「WORKING 必须可结算」。
 
 ★ 变异反证 MV-140-A: 把 mw/ledger.py 的 IN 子句塞回 'WAITING' ⇒
   test_waiting_card_is_not_settleable 必红; 复原后转绿。

@@ -64,10 +64,10 @@ class FsEvent:
     detected_at: float = field(default_factory=time.time)
 
 
-# 当前 ACTIVE run 的 fsnotify 订阅状态 (单例, run 切换时换 watcher)
+# 当前 ACTIVE run 的 fsnotify 订阅状态 (issue#272 C6: 多 run 并行支持)
 _state_lock = threading.Lock()
-_current_watcher: Optional["TodoMdWatcher"] = None
-_current_run_id: Optional[str] = None
+# issue#272 C6: 从单 watcher 改为多 watcher 集合, 支持多 run 并行
+_current_watchers: dict[str, "TodoMdWatcher"] = {}  # run_id → watcher
 
 
 class TodoMdWatcher:
@@ -190,14 +190,10 @@ class TodoMdWatcher:
             log.warning("[fsnotify] queue full, dropping event for %s", task_id)
 
     def _resolve_current_card(self) -> Optional[str]:
-        """从 ledger 读「当前唯一 ACTIVE run 的 current_card_id」—— fsnotify 路由锚点。
+        """从 ledger 读当前 run 的 current_card_id —— fsnotify 路由锚点 (issue#272 C6: 多 run).
 
-        注意: 不按 watcher 绑定的 self._run_id 过滤。因为 run 切换时 watcher
-        重挂有最多 15s 延迟 (sync_watcher 每轮跑), 期间 self._run_id 是 stale
-        的旧 run, 用它过滤会查不到 → 事件被误 skip (2026-10-04 170 实测:
-        新 run launch 后 touch TODO.md, fsnotify 捕获到但路由到旧 run skip)。
-        ledger 有 partial UNIQUE INDEX 保证同时只有一个 ACTIVE run, 所以直接
-        查 status='ACTIVE' 的 current_card_id 就是此刻该结算的卡, 无歧义。
+        issue#272 C6: 多 run 并行后, 每个 watcher 绑定特定 run_id, 应该只查询该 run 的
+        current_card_id, 而不是任意 ACTIVE run 的。这样能确保事件路由到正确的 run。
 
         用短连接 (每次事件新建), 避免跨线程共享 sqlite 连接的并发问题;
         WAL 模式下读是 ms 级 (实测 fsnotify 捕获延迟 ~8ms), 不影响实时性。
@@ -208,9 +204,11 @@ class TodoMdWatcher:
             import sqlite3
             c = sqlite3.connect(self._ledger_db, timeout=5)
             try:
+                # issue#272 C6: 按 run_id 过滤, 确保路由到正确的 run
                 row = c.execute(
                     "SELECT current_card_id FROM team_work_runs "
-                    "WHERE status='ACTIVE' LIMIT 1").fetchone()
+                    "WHERE status='ACTIVE' AND run_id=? LIMIT 1",
+                    (self._run_id,)).fetchone()
                 return row[0] if row else None
             finally:
                 c.close()
@@ -242,57 +240,64 @@ def _read_current_kanban_task(todo_md: Path) -> Optional[str]:
 
 def sync_watcher(ledger, hermes_home: str, base: str,
                  registry: Optional[dict] = None) -> Optional[TodoMdWatcher]:
-    """把 fsnotify 订阅同步到当前 ACTIVE run。
+    """把 fsnotify 订阅同步到所有 ACTIVE run (issue#272 C6: 多 run 并行).
 
     调用时机:
       - run_loop 启动时 (fsnotify 接管前的初始状态)
       - 每轮 reap_once 后 (run 切换 / 关闭 → 重挂 watcher)
 
-    行为:
-      - 取 ledger.get_active_team_work()
-      - 若 run_id / project_workspace 与当前 watcher 一致 → 不动
-      - 否则: 停旧 watcher, 起新 watcher (新 run / 新 workspace)
-      - 若无 ACTIVE run → 停旧 watcher, 返回 None (T3: 防误激活)
+    行为 (issue#272 C6: 集合 diff 增挂/撤挂):
+      - 取 ledger.get_active_team_runs() 获取所有 ACTIVE run 列表
+      - 计算当前已挂 watcher 集合与目标 ACTIVE run 集合的 diff
+      - 新增 run → 挂新 watcher
+      - 已关闭 run → 撤掉 watcher
+      - 若无 ACTIVE run → 撤掉所有 watcher (T3: 防误激活)
 
-    不抛异常: watcher 启动失败时 log + 返回 None, run_loop 不挂。
+    返回值: 返回第一个 watcher (兼容旧 caller), 若无则返回 None。
+
+    不抛异常: watcher 启动失败时 log + 继续, run_loop 不挂。
     """
-    global _current_watcher, _current_run_id
+    global _current_watchers
     try:
-        active = ledger.get_active_team_work()
+        active_runs = ledger.get_active_team_runs()
     except Exception as e:
-        log.warning("[fsnotify] ledger.get_active_team_work failed: %s", e)
-        return _current_watcher
+        log.warning("[fsnotify] ledger.get_active_team_runs failed: %s", e)
+        return next(iter(_current_watchers.values()), None) if _current_watchers else None
 
-    target_run = active["run_id"] if active else None
-    target_ws = (active or {}).get("project_workspace")
+    # 构建目标 run_id → (run_id, project_workspace) 映射
+    target_map: dict[str, dict] = {r["run_id"]: r for r in active_runs if r.get("project_workspace")}
 
     with _state_lock:
-        if target_run == _current_run_id and _current_watcher is not None:
-            return _current_watcher
-        # 切换: 停旧
-        if _current_watcher is not None:
+        # 计算 diff: 需要撤掉的 (已不在目标集合中)
+        to_remove = set(_current_watchers.keys()) - set(target_map.keys())
+        for run_id in to_remove:
+            watcher = _current_watchers.pop(run_id, None)
+            if watcher:
+                try:
+                    watcher.stop()
+                    log.info("[fsnotify] revoked watcher for run %s", run_id)
+                except Exception as e:
+                    log.warning("[fsnotify] stop watcher for run %s failed: %s", run_id, e)
+
+        # 计算 diff: 需要新增的 (在目标集合中但尚未挂)
+        to_add = set(target_map.keys()) - set(_current_watchers.keys())
+        for run_id in to_add:
+            run_info = target_map[run_id]
+            ws = run_info["project_workspace"]
             try:
-                _current_watcher.stop()
+                w = TodoMdWatcher(ws, run_id, ledger_db=getattr(ledger, "path", None))
+                w.start()
+                _current_watchers[run_id] = w
+                log.info("[fsnotify] attached watcher for run %s ws=%s", run_id, ws)
             except Exception as e:
-                log.warning("[fsnotify] stop old watcher failed: %s", e)
-            _current_watcher = None
-            _current_run_id = None
-        # 无 ACTIVE run → 不挂新 watcher
-        if not target_run or not target_ws:
-            log.info("[fsnotify] no active run, watcher cleared")
-            return None
-        # 起新
-        try:
-            w = TodoMdWatcher(target_ws, target_run,
-                             ledger_db=getattr(ledger, "path", None))
-            w.start()
-            _current_watcher = w
-            _current_run_id = target_run
-            return w
-        except Exception as e:
-            log.warning("[fsnotify] start watcher for %s failed: %s",
-                        target_ws, e)
-            return None
+                log.warning("[fsnotify] start watcher for run %s ws=%s failed: %s", run_id, ws, e)
+
+        # 若无 ACTIVE run, 记录日志
+        if not active_runs:
+            log.info("[fsnotify] no active runs, all watchers revoked")
+
+    # 返回第一个 watcher (兼容旧 caller 期望单个返回值)
+    return next(iter(_current_watchers.values()), None) if _current_watchers else None
 
 
 def event_processor_loop(*, ledger, hermes_home: str, base: str,

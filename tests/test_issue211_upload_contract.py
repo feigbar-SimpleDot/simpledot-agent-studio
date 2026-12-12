@@ -6,8 +6,8 @@
 
   U1  api_upload: base64 入 → 落盘 UPLOAD_DIR → 返回绝对路径, 文件字节
       与输入逐字一致 (AC-211-BE-2)。
-  U2  api_upload: 单文件 >20MB ⇒ ValueError 且文案含「20MB」(AC-211-BE-3,
-      固定文案口径, 不回显异常原文之外的动态内容)。
+  U2  api_upload: 单文件 >200MB ⇒ UploadTooLarge(ValueError 子类) 且文案含
+      「200MB」(AC-211-BE-3, docs/upload-200mb/PLAN.md §1.1/§3.1 联动)。
   U3  api_upload: 缺数据 / 非法 base64 ⇒ ValueError 固定文案。
   U4  build_dispatch_message: detail 含【附件】清单 ⇒ 绝对路径逐字出现
       在首条派发消息中, 不裁剪不转义 (AC-211-BE-4; PLAN §1.4 协议格式)。
@@ -21,8 +21,10 @@
 from __future__ import annotations
 
 import base64
+import json
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -76,19 +78,20 @@ def test_upload_bare_base64_without_dataurl_prefix(upload_dir):
     assert Path(d["path"]).read_bytes() == b"\x00\x01\x02"
 
 
-# ── U2: 20MB 超限拒绝 (AC-211-BE-3) ─────────────────────────────────
-def test_upload_rejects_over_20mb(upload_dir):
-    raw = b"x" * (C.UPLOAD_MAX_BYTES + 1)   # 20MB + 1 字节
+# ── U2: 200MB 超限拒绝 (AC-211-BE-3, docs/upload-200mb/PLAN.md §4 表 #1) ──
+def test_upload_rejects_over_200mb(upload_dir):
+    raw = b"x" * (C.UPLOAD_MAX_BYTES + 1)   # 200MB + 1 字节
     with pytest.raises(ValueError) as ei:
         C.api_upload({"name": "big.bin",
                       "data": base64.b64encode(raw).decode()})
-    assert "20MB" in str(ei.value)
+    assert "200MB" in str(ei.value)
+    assert isinstance(ei.value, C.UploadTooLarge)   # 结构化判别 (AC-12)
     # 超限文件不得落盘
     assert not list(upload_dir.glob("*"))
 
 
 def test_upload_allows_exactly_20mb_boundary(upload_dir):
-    """边界不误伤: 恰好 20MB 合法 (闸是严格大于)。"""
+    """边界不误伤: 恰好 UPLOAD_MAX_BYTES (现 200MB) 合法 (闸是严格大于)。"""
     raw = b"x" * C.UPLOAD_MAX_BYTES
     d = C.api_upload({"name": "edge.bin",
                       "data": base64.b64encode(raw).decode()})
@@ -106,6 +109,65 @@ def test_upload_bad_base64_fixed_error(upload_dir):
     with pytest.raises(ValueError) as ei:
         C.api_upload({"name": "a.txt", "data": "data:text/plain;base64,a"})
     assert str(ei.value) == "附件 base64 解码失败"
+
+
+# ── U7: 路由级超限映射 413 attachment_too_large (PLAN §3.1 / AC-12) ──
+# _FakeHandler 口径照抄 tests/test_issue190_console_hardening.py:
+# 绕开 BaseHTTPRequestHandler.__init__ (不联网), 只装路由所需属性。
+class _FakeRfile:
+    def __init__(self, body: bytes = b""):
+        self.body = body
+        self.reads = 0
+
+    def read(self, n):
+        self.reads += 1
+        return self.body[:n]
+
+
+class _FakeHandler(C.Handler):
+    def __init__(self, path, headers=None, body=b""):
+        self.path = path
+        self.headers = headers or {}
+        self.status = None
+        self.sent_headers = []
+        self.body = b""
+        self.wfile = self
+        self.rfile = _FakeRfile(body)
+
+    def send_response(self, code):
+        self.status = code
+
+    def send_header(self, k, v):
+        self.sent_headers.append((k, v))
+
+    def end_headers(self):
+        pass
+
+    def write(self, chunk):
+        self.body += bytes(chunk)
+        return len(chunk)
+
+
+def test_route_upload_too_large_maps_413_structured_error():
+    """do_POST /api/upload 触发 UploadTooLarge ⇒ 413 + attachment_too_large
+    + max_bytes (docs/upload-200mb/PLAN.md §3.1: 前端结构化判别的数据源)。"""
+    h = _FakeHandler("/api/upload", {"Content-Length": "2"}, b"{}")
+    with mock.patch.object(C, "api_upload",
+                           side_effect=C.UploadTooLarge(C.UPLOAD_MAX_BYTES)):
+        h.do_POST()
+    assert h.status == 413, f"期望 413, got {h.status}"
+    resp = json.loads(h.body or b"{}")
+    assert resp.get("error") == "attachment_too_large", f"got {resp!r}"
+    assert resp.get("max_bytes") == C.UPLOAD_MAX_BYTES, f"got {resp!r}"
+
+
+def test_route_upload_plain_value_error_still_422():
+    """回归锚: 普通 ValueError 仍走 422 分支 (UploadTooLarge 插分支不吞既有语义)。"""
+    h = _FakeHandler("/api/upload", {"Content-Length": "2"}, b"{}")
+    with mock.patch.object(C, "api_upload", side_effect=ValueError("缺少附件数据")):
+        h.do_POST()
+    assert h.status == 422, f"期望 422, got {h.status}"
+    assert json.loads(h.body or b"{}").get("error") == "缺少附件数据"
 
 
 # ── U4: 派发消息对附件清单原文透传 (AC-211-BE-4) ────────────────────

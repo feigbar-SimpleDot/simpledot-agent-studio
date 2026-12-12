@@ -94,8 +94,14 @@ function TreeEntry({ entry, depth, onPick, onToggle, expandedSet, loadingSet,
 }
 
 // 树主体
-export function FileTree({ project, revealPath, onPick, onEnterDir, refreshKey }) {
+// PLUGIN-UI s3 §5.3 (A-05): 新增**可选** onError prop (ref 镜像模式, 防重渲染
+// 循环 — FilesView 若传内联函数直接进 loadRoot 依赖数组会致 fsList 无限循环;
+// 抽屉调用处不传 ⇒ onErrorRef.current === undefined ⇒ 行为逐字节不变)。
+export function FileTree({ project, revealPath, onPick, onEnterDir, refreshKey, onError }) {
   const { t } = useTranslation()
+  // onError ref 镜像: 依赖数组保持 [loadRoot, refreshKey] 不变 (§5.3)。
+  const onErrorRef = useRef(onError)
+  useEffect(() => { onErrorRef.current = onError })
   // items: 根层条目, 每条带 .path (rel) 用于 TreeEntry 键控
   const [items, setItems] = useState([])
   const [loading, setLoading] = useState(false)
@@ -136,6 +142,11 @@ export function FileTree({ project, revealPath, onPick, onEnterDir, refreshKey }
         setErrKind(e.status === 404 ? 404 : e.status === 403 ? 403 : 500)
       } else {
         setErrKind('network')
+      }
+      // PLUGIN-UI s3 §5.3: 可选 onError 回调 (FilesView E8 项目消失回退用;
+      // 抽屉不传 ⇒ 无副作用)。status 透传, 非 FsHttpError ⇒ 'network'。
+      if (onErrorRef.current) {
+        onErrorRef.current(e instanceof FsHttpError ? e.status : 'network')
       }
     } finally {
       setLoading(false)

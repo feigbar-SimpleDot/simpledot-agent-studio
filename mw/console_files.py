@@ -501,8 +501,8 @@ def handle_fs_get(handler, path: str, qs) -> None:
 # 与 mw/console.py 的 UPLOAD_MAX_BYTES 刻意等值 (同 WS_* 根常量的"复制读取
 # + 测试防漂移"模式, 见本文件头部注释); 防漂移断言在
 # tests/test_issue158_fs_write.py T-158-K (MV-158-J 的牙齿)。
-FS_UPLOAD_MAX_BYTES = 20 * 1024 * 1024   # 解码后原始文件上限 (20MB, 对齐 /api/upload)
-FS_UPLOAD_MAX_BODY = 28 * 1024 * 1024    # 请求体原始字节上限 (base64 膨胀 4/3 的兜底闸)
+FS_UPLOAD_MAX_BYTES = 200 * 1024 * 1024   # 解码后原始文件上限 (200MB, 对齐 /api/upload)
+FS_UPLOAD_MAX_BODY = 272 * 1024 * 1024    # 请求体原始字节上限 (base64(200MiB)≈266.67MiB + JSON 包装余量)
 FS_NAME_MAX_LEN = 200                    # 消毒后文件名长度上限 (防 ENAMETOOLONG)
 
 
@@ -629,6 +629,9 @@ def handle_fs_post(handler, p: str, payload, body_bytes: int = 0) -> None:
             if not isinstance(payload, dict):
                 raise FsPathError(400, "bad request")
             raw = _decode_upload_b64(str(payload.get("data") or ""))
+            # D6 早释 (docs/upload-200mb/PLAN.md §5): 解码成功后释放 payload
+            # 里的 base64 大字符串引用, 写盘期省内存, 零语义变化。
+            payload["data"] = ""
             data = api_fs_upload(str(payload.get("project") or ""),
                                  str(payload.get("path") or ""),
                                  str(payload.get("name") or ""), raw)

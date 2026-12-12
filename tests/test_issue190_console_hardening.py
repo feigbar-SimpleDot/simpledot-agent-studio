@@ -394,8 +394,13 @@ def test_c166_constant_is_64mb():
 
 
 def test_c166_oversize_body_returns_413():
-    """C1: Content-Length 超上限 ⇒ 413 payload_too_large。"""
-    h = _FakeHandler("/api/upload",
+    """C1: Content-Length 超上限 ⇒ 413 payload_too_large。
+
+    docs/upload-200mb/PLAN.md §4 表 #7: 路径从 /api/upload 换为
+    /api/no-such-endpoint —— 上传两端点改走 UPLOAD_BODY_MAX_BYTES 专项闸
+    后, 本用例验证的是横切闸 (POST_BODY_MAX_BYTES) 语义, 与端点无关。
+    """
+    h = _FakeHandler("/api/no-such-endpoint",
                      {"Content-Length": str(console.POST_BODY_MAX_BYTES + 1)})
     h.do_POST()
     check("C1 超限 body ⇒ 413", h.status == 413, f"got {h.status}")
@@ -405,8 +410,8 @@ def test_c166_oversize_body_returns_413():
 
 
 def test_c166_oversize_body_is_not_read_into_memory():
-    """C2: 超限时不得读 rfile —— 闸必须落在「读」之前。"""
-    h = _FakeHandler("/api/upload",
+    """C2: 超限时不得读 rfile —— 闸必须落在「读」之前。(路径同 C1 换端点)"""
+    h = _FakeHandler("/api/no-such-endpoint",
                      {"Content-Length": str(console.POST_BODY_MAX_BYTES + 1)},
                      body=b"x" * 1024)
     h.do_POST()
@@ -423,6 +428,34 @@ def test_c166_at_limit_is_not_rejected():
           h.status != 413, f"got {h.status}")
     check("C3 等于上限 ⇒ 落到 404 (路由层正常处理)",
           h.status == 404, f"got {h.status}")
+
+
+def test_upload_body_gate_oversize_returns_413():
+    """C5 (docs/upload-200mb/PLAN.md §2.3/§4 表 #7): /api/upload 走专项闸
+    UPLOAD_BODY_MAX_BYTES (272MB) —— CL 超限 ⇒ 413 payload_too_large 且零读。"""
+    h = _FakeHandler("/api/upload",
+                     {"Content-Length": str(console.UPLOAD_BODY_MAX_BYTES + 1)},
+                     body=b"x" * 1024)
+    h.do_POST()
+    check("C5 /api/upload 超专项闸 ⇒ 413", h.status == 413, f"got {h.status}")
+    check("C5 /api/upload 超专项闸 ⇒ error=payload_too_large",
+          json.loads(h.body or b"{}").get("error") == "payload_too_large",
+          f"got {h.body!r}")
+    check("C5 /api/upload 超专项闸 ⇒ rfile 零次读 (先拦后读)",
+          h.rfile.reads == 0, f"reads={h.rfile.reads}")
+
+
+def test_upload_body_gate_at_limit_is_not_rejected():
+    """C6 (PLAN §4 表 #7, 仿 C3): /api/upload CL=恰好 UPLOAD_BODY_MAX_BYTES
+    ⇒ 不被闸拦 (严格大于), 落到端点级校验 (缺附件数据 ⇒ 422)。"""
+    h = _FakeHandler("/api/upload",
+                     {"Content-Length": str(console.UPLOAD_BODY_MAX_BYTES)},
+                     body=b"{}")
+    h.do_POST()
+    check("C6 /api/upload 恰好专项闸 ⇒ 不被 413 拦",
+          h.status != 413, f"got {h.status}")
+    check("C6 /api/upload 恰好专项闸 ⇒ 落到端点级校验 422",
+          h.status == 422, f"got {h.status}")
 
 
 # ── #176: 外层兜底不再回显 str(e) ─────────────────────────────────────
@@ -507,6 +540,8 @@ def main():
         test_c166_oversize_body_returns_413,
         test_c166_oversize_body_is_not_read_into_memory,
         test_c166_at_limit_is_not_rejected,
+        test_upload_body_gate_oversize_returns_413,
+        test_upload_body_gate_at_limit_is_not_rejected,
         test_d176_internal_error_does_not_echo_exception_text,
         test_d176_server_log_keeps_full_exception,
         test_d176_value_error_branch_still_returns_422_with_text,

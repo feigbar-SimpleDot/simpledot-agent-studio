@@ -11,6 +11,7 @@ mw 不建 kanban 卡 / 不 claim / 不播种 TODO.md —— 那些是 main 的�
 """
 import argparse
 import json
+import logging
 import os
 import sys
 import threading
@@ -136,6 +137,28 @@ def cmd_resume(args):
     return 0
 
 
+def _attach_reaper_file_handler():
+    """issue #263: reaper 独立落盘 ${MW_HOME}/logs/reaper.log。
+
+    只在 cmd_reaper 进程入口调用 —— 严禁模块级: console 进程也 import
+    mw.reaper, 模块级挂 handler 会让两个进程共写同一文件。轮转策略照抄
+    console (console.py: 5 MiB × 3 备份); 保留 mw.reaper 模块级 stderr
+    handler (docker logs 不回归)。落点不可写时 fail-open 退回 stderr。
+    """
+    from logging.handlers import RotatingFileHandler
+    try:
+        log_dir = os.path.join(str(BASE), "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        h = RotatingFileHandler(
+            os.path.join(log_dir, "reaper.log"),
+            maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        h.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s"))
+        logging.getLogger("mw.reaper").addHandler(h)
+    except OSError:
+        pass
+
+
 def cmd_reaper(args):
     """reaper 主循环入口。
 
@@ -145,6 +168,7 @@ def cmd_reaper(args):
       - 轮询 (15s): fsnotify 漏事件修复
       - stuck (5min): PENDING 挂死主动唤醒 main
     """
+    _attach_reaper_file_handler()  # issue #263: reaper 自身日志落盘
     from .reaper import reap_once, run_loop
     from .realtime import start_realtime
     ledger = _ledger()

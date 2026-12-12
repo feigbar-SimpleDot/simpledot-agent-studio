@@ -1,0 +1,85 @@
+# 04-worker-template.yaml — worker 模板 (定稿; 由 k3s_worker.sh 渲染 __WORKER_NAME__ 等变量)
+# 对齐 deploy/worker.compose.yaml + console.py COMPOSE_TEMPLATE:547-591。
+# ★ DNS 命名: k8s 不允许下划线 (RFC 1123), Service 名 hermes-<name> (连字符);
+#   registry.json 的 api_url 必须同步为 http://hermes-<name>:8642 (评估 §3.6 步骤 5)。
+# 变量: __WORKER_NAME__ (已转连字符) / __IMAGE__ / __HOST_DATA_ROOT__
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hermes-__WORKER_NAME__
+  namespace: hermes-agents
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: hermes-__WORKER_NAME__ } }
+  template:
+    metadata: { labels: { app: hermes-__WORKER_NAME__ } }
+    spec:
+      # issue #256: k8s 等价 compose stop_grace_period 90s — 必须 > HERMES_RESTART_DRAIN_TIMEOUT
+      #   (60s, env 见下方), 否则 drain 未完即 SIGKILL。
+      terminationGracePeriodSeconds: 90
+      securityContext: { runAsUser: 10000, runAsGroup: 10000, fsGroup: 10000 }
+      containers:
+        - name: gateway
+          image: __IMAGE__
+          # P7 实机修复: k8s command 覆盖 ENTRYPOINT, compose command 是追加参数。
+          # 镜像 ENTRYPOINT=/opt/hermes/docker/entrypoint-dispatch.sh, 用 command 会
+          # 报 exec: "gateway": executable file not found (RunContainerError); 必须走 args。
+          args: ["gateway", "run"]         # worker.compose.yaml:22
+          ports:
+            - { containerPort: 8642 }
+          env:
+            - name: API_SERVER_ENABLED
+              value: "true"
+            - name: API_SERVER_HOST
+              value: "0.0.0.0"
+            - name: API_SERVER_KEY
+              valueFrom: { secretKeyRef: { name: hermes-worker-__WORKER_NAME__, key: API_SERVER_KEY } }
+            - name: API_SERVER_CORS_ORIGINS
+              value: "*"
+            - name: HERMES_WRITE_SAFE_ROOT
+              value: "/share_workspace"        # ★ 缺了 worker 写不了共享卷 (DEPLOY.md §2)
+            - name: HERMES_YOLO_MODE
+              value: "1"
+            - name: HERMES_STREAM_READ_TIMEOUT
+              value: "1800"
+            - name: HERMES_LOCAL_STREAM_STALE_TIMEOUT
+              value: "1800"
+            - name: HERMES_RESTART_DRAIN_TIMEOUT
+              value: "60"                    # issue #256: 同 worker.compose.yaml
+          volumeMounts:
+            - { name: opt-data, mountPath: /opt/data }
+            - { name: share-workspace, mountPath: /share_workspace }
+      volumes:
+        - { name: opt-data, persistentVolumeClaim: { claimName: pvc-worker-__WORKER_NAME__-opt-data } }
+        - { name: share-workspace, persistentVolumeClaim: { claimName: pvc-share-workspace } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermes-__WORKER_NAME__          # 连字符! registry api_url 与此一致
+  namespace: hermes-agents
+spec:
+  selector: { app: hermes-__WORKER_NAME__ }
+  ports:
+    - { name: gateway, port: 8642, targetPort: 8642 }
+---
+# 每 worker 一条 PV/PVC (要求3: 单独持久化, 备份 = tar $HOST_DATA_ROOT/optdata/<name>)
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: pv-worker-__WORKER_NAME__-opt-data }
+spec:
+  capacity: { storage: 10Gi }
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath: { path: __HOST_DATA_ROOT__/optdata/__WORKER_NAME__, type: DirectoryOrCreate }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: pvc-worker-__WORKER_NAME__-opt-data, namespace: hermes-agents }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+  volumeName: pv-worker-__WORKER_NAME__-opt-data
+  storageClassName: ""

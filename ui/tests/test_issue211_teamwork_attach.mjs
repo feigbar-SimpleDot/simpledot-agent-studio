@@ -8,7 +8,7 @@
 // 覆盖 (AC 对照):
 //   T1  FE-2 弹窗含附件字段: twFiles state + type="file" multiple input + 隐藏 input ref。
 //   T2  FE-3 上传走 /api/upload: uploadTwFile 内 fetch 仅命中既有端点, 无新端点字符串。
-//   T3  FE-4 前端 20MB 预检: TW_ATTACH_MAX_BYTES = 20 * 1024 * 1024 且在选择路径参与比较;
+//   T3  FE-4 前端 200MB 预检: TW_ATTACH_MAX_BYTES = 200 * 1024 * 1024 且在选择路径参与比较;
 //          5 个/任务上限常量在位。
 //   T4  FE-5 detail 拼装格式: buildTeamWorkDetail 抽取直测 (vm), 与后端契约
 //          tests/test_issue211_upload_contract.py 的 ATTACH_DETAIL 逐字对齐
@@ -19,7 +19,7 @@
 //   T8  提交守卫: submitTeamWork 拒 uploading 中提交; 确定钮 disabled 含 uploading 分支。
 //
 // 变异反证锚 (MV): MV-211-A 删 multiple → T1 红; MV-211-B 改上传端点 → T2 红;
-//   MV-211-C 改 20MB 常量 → T3 红; MV-211-D 改【附件】格式(去空行/改前缀) → T4 红;
+//   MV-211-C 改 200MB 常量 → T3 红; MV-211-D 改【附件】格式(去空行/改前缀) → T4 红;
 //   MV-211-E 任一语种删 attach_* 键 → T5 红; MV-211-F 删 closeTeamWork 的
 //   setTwFiles([]) → T6 红; MV-211-G 文案键改硬编码 → T7 红。
 //
@@ -97,10 +97,10 @@ test('T2 FileReader → dataURL 模式与聊天附件一致', () => {
   assert(/readAsDataURL\(file\)/.test(uploadFn), '应 FileReader.readAsDataURL 读文件')
 })
 
-// ── T3 (AC-211-FE-4): 前端 20MB 预检 + 5 个上限 ──────────────────────
-test('T3 20MB 常量 = 20 * 1024 * 1024 且在选择路径参与比较', () => {
-  assert(/const TW_ATTACH_MAX_BYTES = 20 \* 1024 \* 1024/.test(chat),
-    '缺常量 const TW_ATTACH_MAX_BYTES = 20 * 1024 * 1024')
+// ── T3 (AC-211-FE-4): 前端 200MB 预检 + 5 个上限 ─────────────────────
+test('T3 200MB 常量 = 200 * 1024 * 1024 且在选择路径参与比较', () => {
+  assert(/const TW_ATTACH_MAX_BYTES = 200 \* 1024 \* 1024/.test(chat),
+    '缺常量 const TW_ATTACH_MAX_BYTES = 200 * 1024 * 1024')
   assert(/f\.size > TW_ATTACH_MAX_BYTES/.test(chat),
     '选择路径须存在 f.size > TW_ATTACH_MAX_BYTES 预检 (超限不发请求)')
 })
@@ -108,9 +108,15 @@ test('T3 5 个/任务上限常量在位并参与预检', () => {
   assert(/const TW_ATTACH_MAX_FILES = 5/.test(chat), '缺常量 const TW_ATTACH_MAX_FILES = 5')
   assert(/TW_ATTACH_MAX_FILES - twFiles\.length/.test(chat), '超数预检应基于 TW_ATTACH_MAX_FILES')
 })
-test('T3 服务端 20MB 闸文案映射本地化 (双保险)', () => {
-  assert(/includes\('20MB'\)/.test(uploadFn),
-    '服务端 ValueError 文案「附件超过 20MB 上限」须映射 attach_too_large 本地化')
+test('T3 服务端超限结构化判别映射 (status 413 / attachment_too_large, AC-12)', () => {
+  // docs/upload-200mb/PLAN.md §4 表 #10: 守护牙齿从「锁 20MB 文案子串」
+  // 翻转为「锁结构化判别」—— 子串匹配即 AC-12 点名的脆弱点, 不得回潮。
+  assert(/attachment_too_large/.test(uploadFn),
+    "uploadTwFile 须按服务端短码 'attachment_too_large' 判别超限")
+  assert(/status === 413/.test(uploadFn),
+    'uploadTwFile 须按 HTTP status 413 判别超限 (覆盖横切闸 payload_too_large 形态)')
+  assert(!/includes\('20MB'\)/.test(chat),
+    "源码不得残留 includes('20MB') 文案子串匹配 (AC-12)")
 })
 
 // ── T4 (AC-211-FE-5): detail 拼装格式, 抽取直测 + 后端契约逐字对齐 ───

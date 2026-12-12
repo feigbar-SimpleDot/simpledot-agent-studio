@@ -89,6 +89,31 @@ export const api = {
     '/api/workers/:name'),
   settings: () => net(
     fetch('/api/settings').then((r) => j(r, '/api/settings')), '/api/settings'),
+  // ── PLUGIN-ARCH §4.5 (R1, 2026-12-11): 插件动态配置面 ──────────────
+  // 发现 (只读投影) 与 config 写回。端点标签用路径模板 (issue #75 纪律:
+  // 标签稳定 + 用户可控字符串不进错误文案 — name 经 encodeURIComponent)。
+  plugins: () => net(
+    fetch('/api/plugins').then((r) => j(r, '/api/plugins')), '/api/plugins'),
+  savePluginConfig: (name, body) =>
+    net(
+      fetch(`/api/plugins/${encodeURIComponent(name)}/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((r) => j(r, `/api/plugins/:name/config`)),
+      '/api/plugins/:name/config'),
+  // PLUGIN-UI s3 §4.1: 启用/禁用写通道 — 响应携带写后全量投影
+  // (ok/name/enabled/plugins/skipped/note), UI 直接校准渲染, 零二次 GET
+  // (D-06 以响应投影兑现, ARCH-PLUGIN-UI §3.1 W3)。端点标签用路径模板
+  // (issue #75 纪律: name 经 encodeURIComponent, 用户可控字符串不进错误文案)。
+  setPluginEnabled: (name, body) =>
+    net(
+      fetch(`/api/plugins/${encodeURIComponent(name)}/enabled`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((r) => j(r, `/api/plugins/:name/enabled`)),
+      '/api/plugins/:name/enabled'),
   pixelStatus: () => net(
     fetch('/api/pixel/status').then((r) => j(r, '/api/pixel/status')),
     '/api/pixel/status'),
@@ -218,6 +243,13 @@ export const api = {
     '/api/workspaces').catch(() => ({
     workspaces: [], root: '/share_workspace/projects', exists: false,
   })),
+  // PLUGIN-UI s3 §5.4 (A-06): 同端点 fail-faithful 变体 — FilesView 需要区分
+  // 「加载失败」(files.load_failed+retry, AC-E3) 与「真无项目」(files.empty,
+  // AC-C5); 既有 workspaces() 的 fail-soft catch 把网络失败折叠成 exists:false
+  // 空表, 两态不可辨。ChatView 消费方不动 (fail-soft 是其既有语义)。
+  workspacesStrict: () => net(
+    fetch('/api/workspaces').then((r) => j(r, '/api/workspaces')),
+    '/api/workspaces'),
   workspaceCreate: (name) =>
     fetch('/api/workspaces', {
       method: 'POST',

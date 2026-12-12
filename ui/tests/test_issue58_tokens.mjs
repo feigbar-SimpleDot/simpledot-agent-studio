@@ -212,8 +212,52 @@ test('i18n: 顶层全量 flatten 键集合 en == zh (基线 639 → 643 → 644)
   // 报忙但本地无 running 行时的区分文案, 泄漏场景误导排查方向修复,
   // 文案逐字取 docs/gw-leak-241/FIX-PLAN.md §③, 双语同 commit,
   // INV-09 先例口径 —— 键数锚随合法新增同步上调)。
-  assert(fe.size === 894 && fz.size === 894,
-    `期望 820+17+8+1+12+3+1+1+3+16+8+3+1=894 键, 实际 en=${fe.size} zh=${fz.size}`)
+  // 894 → 897: issue #244 s3 新增 3 键 (schedule.btn.resume_run +
+  // schedule.toast.resume_run_ok / resume_queued —— 恢复入口移收件箱 hold 行
+  // + 占用排队语义的两种成功申报文案, 双语同 commit, INV-09 先例口径
+  // —— 键数锚随合法新增同步上调)。
+  // 897 → 912: dashboard-redesign s2 净增 15 键 —— 新增 17 键
+  // (dashboard.updated_ago / live / attention_title / attention_hold / attention_view /
+  //  attention_reaper / attention_auto_off / kpi_active_chains / kpi_working_workers /
+  //  kpi_pending / kpi_hold / kpi_done_24h / stale_note / share_bar_total / idle_empty /
+  //  closed_col_tokens / r5_launch —— 重设计注意力条/KPI 条/Live pill/stale 态/
+  //  share bar 总数/空闲空态/收口 token 列, 逐字取 docs/dashboard-redesign/
+  //  UX-DESIGN.md §6, r5_launch 为 D 区标题补充) 删除 2 键
+  //  (dashboard.c3_hold_warn / chart_total —— 环图与解释句删除后无调用点,
+  //  双语同 commit, INV-09 先例口径 —— 键数锚同步)。
+  // 912 → 921: notify-plugin 链新增 9 键 (settings.group.notify +
+  // settings.row.notify_{plugin_enabled,scan_interval_seconds,confidence_threshold,llm_model}_{label,hint}
+  // —— 设置页「消息通知插件」分组全部文案, 双语同 commit,
+  // INV-09 先例口径 —— 键数锚随合法新增同步上调; 卡片 t_5398b363,
+  // 锚上调由文档同步卡 t_31644ecd 补落, 审计 DOC-AUDIT R-1)。
+  // 921 → 925: issue#272-C3 新增 4 键 (settings.group.parallel +
+  // settings.row.max_parallel_runs_{label,hint} + settings.invalid_max_parallel
+  // —— 并行调度设置分组, 双语同 commit, INV-09 先例口径)。
+  // 925 → 930: issue#272-C7r 新增 5 键 (schedule.busy_hint_{parallel_limit,workspace_busy}
+  // + tboard.multi_active_{title,count} + dashboard.multi_run_active
+  // —— 多 run 并行展示 + 收件箱 Q6 排队原因显式区分, 双语同 commit,
+  // INV-09 先例口径 —— 键数锚随合法新增同步上调)。
+  // 930 → 931: bugfix-s2 (FIX-3) 新增 1 键 (schedule.slots_chip —— 收件箱
+  // 顶栏槽位常驻 chip「槽位 {used}/{max}」, 用户可自解释「为什么第 N+1 个
+  // 任务进倒计时队列」; 双语同 commit, INV-09 先例口径 —— 键数锚随合法
+  // 新增同步上调; 子树口径同步: schedule.* 子树 58 → 59 键)。
+  // 931 → 922: PLUGIN-ARCH s2 删除 9 键 (settings.group.notify +
+  // settings.row.notify_{plugin_enabled,scan_interval_seconds,confidence_threshold,llm_model}_{label,hint}
+  // —— notify 配置键随插件迁出设置页 (plugins/notify/plugin.json),
+  // 双语同 commit, INV-09 先例口径 —— 键数锚随合法删除同步下调)。
+  // 922 → 934: PLUGIN-ARCH s2c (R1) 新增 12 键 (settings.plugins.* 子树
+  // —— 动态插件配置面: title/enabled/disabled/empty/empty_config/save_btn/
+  // saved_toast/invalid_int/invalid_number/skipped/load_failed/hint,
+  // 双语同 commit, INV-09 先例口径 —— 键数锚随合法新增同步上调)。
+  // 934 → 951: PLUGIN-UI s4 (卡 t_7e656cc3) 新增 17 键 (nav.files +
+  // settings.plugins.* 8 键 enable_btn/disable_btn/disabled_note/toggle_err/
+  // enabled_ok_a/disabled_ok_a/enabled_ok_b/disabled_ok_b + 新顶层 files.*
+  // 嵌套对象 8 键 title/select_project/refresh/empty/empty_hint/load_failed/
+  // retry/project_missing —— 插件启用清单闭环 + 文件浏览器独立 TAB 全部
+  // 新增文案, 逐字取 docs/ARCH-PLUGIN-UI.md §6 表, 双语同 commit,
+  // INV-09 先例口径 —— 键数锚随合法新增同步上调)。
+  assert(fe.size === 951 && fz.size === 951,
+    `期望 820+17+8+1+12+3+1+1+3+16+8+3+1+3+15+9+4+5+1-9+12+17=951 键, 实际 en=${fe.size} zh=${fz.size}`)
 })
 
 test('i18n: tboard 子 dict 键集合差集为空 (124+5=129, +1=130)', () => {
@@ -233,8 +277,10 @@ test('i18n: tboard 子 dict 键集合差集为空 (124+5=129, +1=130)', () => {
   // 双语同 commit, INV-09 先例口径)。
   // 131 → 148: Z批 #210 新增 17 键 (tboard hold/resume 按钮与确认弹窗/
   // toast 文案, 双语同 commit, INV-09 先例口径)。
-  assert(ke.size === 148 && kz.size === 148,
-    `期望 tboard 148 键, 实际 en=${ke.size} zh=${kz.size}`)
+  // 148 → 150: issue#272-C7r 新增 2 键 (tboard.multi_active_{title,count}
+  // —— 多 run 并行展示标题 + 计数文案, 双语同 commit, INV-09 先例口径)。
+  assert(ke.size === 150 && kz.size === 150,
+    `期望 tboard 150 键, 实际 en=${ke.size} zh=${kz.size}`)
 })
 
 test('i18n: 4 个 token 新键双边存在且在 tboard.* 下', () => {

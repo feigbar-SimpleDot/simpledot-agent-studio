@@ -34,9 +34,13 @@ import { Toast, Modal, Confirm } from '../components/ui.jsx'
 // running→cancelled = 操作者显式放弃; 关联 ACTIVE run 的取消由后端 409
 // 拦截 (run 出口仍是看板 close/hold, 联动 hold_running_for_run 处理任务)。
 //
-// #214: hold 行无操作按钮 —— 恢复走 run 级 resume (api_team_work_hold_resume),
-// 收件箱不提供任务级解冻入口 (AC-V-4 判据 5 红线: 不得让 hold 进入任何
-// 处理队列或推进路径)。默认分支返回 [] 已满足, 此处仅固化注释。
+// #244 (用户改判, 撤销 #214 旧红线): 旧口径「hold 行无操作按钮 —— 恢复走
+// run 级 resume, 收件箱不提供任务级解冻入口」作废。恢复入口移入收件箱
+// hold 分组行: 按钮调 run 级 resume (api.teamWorkResume, 不发明新端点);
+// 遇占用 run 后端不再 409 拒绝而是登记排队 (当前 run 结束后自动恢复置队顶),
+// 前端按响应 queued/was_already 如实申报。schedActions 状态机不动
+// (hold 仍返回 [], resume_run 按钮在 renderTaskRow 按 status==='hold' 特判
+// 渲染 —— 它是 run 级操作而非排期任务动作, 不进 schedActions 矩阵)。
 export function schedActions(status) {
   if (status === 'pending') return ['pause', 'cancel']
   if (status === 'paused') return ['resume', 'cancel', 'edit']
@@ -219,6 +223,22 @@ export default function ScheduleView({ onNavigate }) {
     } finally { setBusy('') }
   }
 
+  // #244: hold 行恢复入口 (run 级 resume, 复用既有 /hold/resume 端点)。
+  // 后端语义: 无占用 ⇒ 立即恢复 (resumed_tasks 回队顶); 有占用 ⇒ 受理排队
+  // (queued=true, 当前 run 结束后自动恢复)。两种成功都如实申报, 不伪装。
+  const resumeRun = async (task) => {
+    if (busy || !task.run_id) return
+    setBusy(`${task.id}:resume_run`)
+    try {
+      const r = await api.teamWorkResume(task.run_id)
+      afterWrite(r?.queued ? 'schedule.toast.resume_queued'
+                           : 'schedule.toast.resume_run_ok')
+    } catch (e) {
+      setToast({ msg: fmtApiError(e, t), type: 'bad' })
+      refreshTasks()
+    } finally { setBusy('') }
+  }
+
   const toggleAuto = async (v) => {
     if (busy) return
     setBusy('auto')
@@ -312,6 +332,13 @@ export default function ScheduleView({ onNavigate }) {
               {t('schedule.btn.view_board')}
             </button>
           )}
+          {/* #244: hold 行恢复入口 (run 级 resume)。run_id 缺失 (联动未回填)
+              时不渲染 —— 无 run 可恢复, 与旧「无按钮」态一致。 */}
+          {task.status === 'hold' && task.run_id && (
+            <button className="btn-accent btn-sm" disabled={busy !== ''}
+                    onClick={() => resumeRun(task)}>
+              {t('schedule.btn.resume_run')}
+            </button>)}
           {acts.includes('pause') && (
             <button className="btn-ghost btn-sm" disabled={busy !== ''} onClick={() => act(task.id, 'pause', 'schedule.toast.paused')}>
               {t('schedule.btn.pause')}
@@ -370,10 +397,30 @@ export default function ScheduleView({ onNavigate }) {
                  onChange={(e) => toggleAuto(e.target.checked)} />
           <span className="text-sm text-ink">{t('schedule.auto_execute')}</span>
         </label>
+        {/* bugfix-s2 (FIX-3): 槽位常驻 chip — slots_used/slots_max 有值即渲染,
+            used≥max 时 warn 色 (满槽警示), 否则 dim 色 (正常弱化)。数据源 =
+            既有 state (schedule.py:1081-1084 C4 供数), 零新请求。用户可自解释
+            「为什么第 N+1 个任务进倒计时队列」。 */}
+        {typeof state?.slots_used === 'number' && typeof state?.slots_max === 'number' && (
+          <span className={`text-[11.5px] tabular-nums px-1.5 py-0.5 rounded
+                           ${state.slots_used >= state.slots_max ? 'text-warn bg-warn/10' : 'text-dim'}`}
+                title={t('schedule.slots_chip', { used: state.slots_used, max: state.slots_max })}>
+            {t('schedule.slots_chip', { used: state.slots_used, max: state.slots_max })}
+          </span>
+        )}
         {busyReason && (
           <span className="text-[11.5px] text-warn ml-auto">
-            {busyReason === 'gateway_busy' && !state?.running_task_id
-              ? t('schedule.busy_hint_gateway') : t('schedule.busy_hint')}
+            {/* issue#272-C7r Q6: parallel_limit / workspace_busy 显式区分,
+                不用笼统「排队中」; gateway_busy 无本地 running 行 → 泄漏提示。
+                bugfix-s2 (FIX-3): parallel_limit 文案数字化 — 传 {used, max}
+                插值, 用户看到「并行槽位已满 (2/2)」而非笼统「已满」。 */}
+            {busyReason === 'parallel_limit'
+              ? t('schedule.busy_hint_parallel_limit', { used: state?.slots_used, max: state?.slots_max })
+              : busyReason === 'workspace_busy'
+                ? t('schedule.busy_hint_workspace_busy')
+                : busyReason === 'gateway_busy' && !state?.running_task_id
+                  ? t('schedule.busy_hint_gateway')
+                  : t('schedule.busy_hint')}
           </span>
         )}
         {/* issue #164 追加: 「新建任务」入口移除 —— 排期是任务唯一入口,

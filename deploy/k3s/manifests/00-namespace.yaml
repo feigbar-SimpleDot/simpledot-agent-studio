@@ -1,0 +1,5 @@
+# 00-namespace.yaml — k3s 部署命名空间 (定稿, 依据 docs/k3s-eval/K3S-DEPLOY-EVAL.md §3.1)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hermes-agents

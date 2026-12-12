@@ -838,6 +838,14 @@ def _harvest_inner(task_id, ledger, hermes_home, workspace,
                 ledger.clear_team_work_current_card(_tw_run_id)
             except Exception:
                 pass
+            # issue #242 R-1.4: 结算清卡 —— 清该 run 的 inbox 行
+            # current_card_id (takeover_at 保留至下次 dispatch 覆盖)。
+            # best-effort: 失败不阻断结算 (reaper 对账兜底)。
+            try:
+                from . import schedule as _sched
+                _sched.ScheduleStore().clear_current_card(_tw_run_id)
+            except Exception:
+                pass
         try:
             ledger.touch_progress(task_id)
         except Exception:

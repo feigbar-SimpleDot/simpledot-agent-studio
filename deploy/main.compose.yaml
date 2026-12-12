@@ -22,6 +22,9 @@ services:
     # by its own alias always lands on itself.
     hostname: ${MAIN_CONTAINER_NAME:-hermes_main}
     restart: unless-stopped
+    # issue #256: must exceed HERMES_RESTART_DRAIN_TIMEOUT (60s) below, otherwise
+    # docker's default 10s stop grace SIGKILLs the container before drain finishes.
+    stop_grace_period: 90s
     command: ["/opt/mwroot/deploy/main_entry.sh"]   # m1-impl macOS: entry arrives via the ./deploy DIRECTORY mount below (Apple container bind sources must be directories, never single files)
     ports:
       # issue #109 (2026-10-26): gateway 8642 不再发布宿主端口。
@@ -47,6 +50,7 @@ services:
       - main_hermes_main:/opt/data               # main HERMES_HOME (kanban.db/config; skills sub-mounted below override these in-container paths; SOUL.md published as a symlink by main_entry.sh)
       - ./data/share_workspace:/share_workspace  # main<->worker shared volume
       - ./mw:/opt/mwroot/mw                     # middleware + console code (direct repo mount, no copy)
+      - ./plugins:/opt/mwroot/plugins        # PLUGIN-ARCH §4.5.5 (R1, 2026-12-11 user ruling): plugin tree writable in-container — console writes back plugin.json config sections; the original "zero plugin-dir writes" premise (s2 R2, ro) is superseded. Precedent: ./data/mw_data bind (no :ro)
       - ./deploy:/opt/mwroot/deploy:ro          # m1-impl macOS: entry + lib/i18n.sh + .runtime-* staging all arrive as ONE directory mount (supersedes the old single-file entry mount)
       - ./data/mw_data:/mw_data                 # middleware ledger + registry
       # ── m1-impl macOS 目录挂载 (2026-10-18): all bind sources are DIRECTORIES ──
@@ -111,6 +115,14 @@ services:
       # (HERMES_LOCAL_STREAM_STALE_TIMEOUT).
       - HERMES_STREAM_READ_TIMEOUT=1800
       - HERMES_LOCAL_STREAM_STALE_TIMEOUT=1800
+      # issue #256: upstream default restart_drain_timeout=0 interrupts in-flight
+      # runs immediately on stop()/SIGTERM; 60s gives active runs a drain window
+      # (restart_after_turn_timeout=1800 covers in-band /restart; the two are complementary).
+      - HERMES_RESTART_DRAIN_TIMEOUT=60
+      # issue #261: the variable is an os.pathsep-separated allowlist superset —
+      # omitting /opt/data would forbid main's own tools from writing HERMES_HOME,
+      # so both roots are required (worker template has had this since 8660a4a).
+      - HERMES_WRITE_SAFE_ROOT=/opt/data:/share_workspace
 
 # 2026-10-22 issue #82: the shared worker network. Created by deploy/install.sh
 # (docker network create simple-dot) before compose up — declared external here so

@@ -11,7 +11,7 @@
   EP1  hold 端点: 404 / 成功 (hold_reason+actor 留痕) / 幂等 / 非 ACTIVE 409 /
        current_card 不动 (§1.3 不杀 worker 冻结语义)
   EP2  resume 端点: 404 / 成功 / 已 ACTIVE 幂等 / 终态 409 /
-       UNIQUE 冲突 409「已有执行中的 run」
+       UNIQUE 冲突 ⇒ #244 改判排队受理 (queued=true, 不再 409)
   EP3  HOLD run 允许 close / archive (§1.3 边界裁决)
   LK   schedule 联动: hold→running inbox 任务置 hold;
        resume→pending 且 added_at = min(pending)-1 回队顶
@@ -208,11 +208,12 @@ def test_mig2_schedule_rebuild_adds_hold(tmp_path):
     assert "'hold'" in ddl
     t = store.get("t_old")
     assert t is not None and t["status"] == "pending"  # 数据保留
-    # 版本行推进到 3
+    # 版本行推进到当前 SCHEMA_VERSION (#210 时为 3; issue #242 R-1 升 v4
+    # 增 run 级 inbox 三列 —— 本测试锁的是「迁移推进到当前版本」语义)
     ver = sqlite3.connect(db).execute(
         "SELECT value FROM schedule_settings WHERE key='schema_version'"
     ).fetchone()[0]
-    assert int(ver) == S.SCHEMA_VERSION == 3
+    assert int(ver) == S.SCHEMA_VERSION == 4
     # 迁移后 CHECK 放行 hold
     sqlite3.connect(db).execute(
         "UPDATE schedule_tasks SET status='hold' WHERE id='t_old'")
@@ -237,15 +238,48 @@ def test_sm_hold_resume_state_machine(env):
     assert led.resume_team_work("r1", actor="user") is None
 
 
-def test_sm_resume_unique_conflict(env):
+def test_sm_resume_unique_conflict(env, tmp_path, monkeypatch):
+    """issue#272 FIX-CR/CR-1 改写: resume 槽位护栏语义。
+
+    旧语义 (C1 之前): resume 撞全局唯一索引 idx_team_work_one_active
+    ⇒ IntegrityError。C1 已 DROP 该索引换成 per-workspace 表达式索引,
+    跨 workspace resume 不再撞任何索引; 全局槽位改由 resume_team_work
+    语句级原子计数护栏兜底 (N=1 满槽 ⇒ 0 行 ⇒ None)。
+    本测试断言两分支:
+      (a) 跨 ws + N=1 满槽 ⇒ resume 返回 None (护栏拦下, run 保持 HOLD);
+      (b) 同 ws (N=2 槽位足够) ⇒ 撞表达式唯一索引 ⇒ IntegrityError。
+    """
     led, _ = env
+    # ── (a) 跨 workspace + N=1 满槽: 计数护栏拦下 ⇒ None ──
     led.create_team_work_run("r1", "s1", "需求1")
     assert led.hold_team_work("r1", reason="冻结", actor="main") == "HOLD"
-    led.create_team_work_run("r2", "s2", "需求2")  # hold 后空位, r2 可起
-    # resume r1 撞 partial UNIQUE INDEX ⇒ IntegrityError (端点转 409)
+    led.create_team_work_run("r2", "s2", "需求2")  # hold 后空位, r2 可起 (ACTIVE)
+    # resume r1 (跨 ws, N=1 满槽) ⇒ 计数护栏 0 行 ⇒ None (不再撞索引)
+    assert led.resume_team_work("r1", actor="user") is None
+    assert led.get_team_work("r1")["status"] == "HOLD"  # 护栏拦下未污染
+
+    # ── (b) 同 workspace (N=2): 撞 idx_team_work_workspace_active ⇒ IntegrityError ──
+    # 钉 N=2: r2 保持 ACTIVE, r3 HOLD 同 ws — resume r3 时 COUNT=1 < 2
+    # 计数护栏放行, 但 UPDATE 置 ACTIVE 撞 wsX 唯一索引 ⇒ IntegrityError。
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text('{"max_parallel_runs": 2}', encoding="utf-8")
+    import mw.settings as mw_settings
+    monkeypatch.setattr(mw_settings, "SETTINGS_PATH", settings_path)
+    monkeypatch.delenv("MW_MAX_PARALLEL_RUNS", raising=False)
+    # r3: 原始 SQL 塞 HOLD 同 ws (绕过 create 护栏的 ws 检查 — 该检查是
+    # 应用层抢先检查, DB 层唯一索引才是本分支要验的兜底)
+    led.conn.execute(
+        "INSERT INTO team_work_runs (run_id, initiator_session, initial_task, "
+        "project_workspace, status, created_at) "
+        "VALUES ('r3','s3','需求3','','HOLD',9999.0)")
+    led.conn.execute(
+        "UPDATE team_work_runs SET project_workspace="
+        "(SELECT project_workspace FROM team_work_runs WHERE run_id='r2') "
+        "WHERE run_id='r3'")
+    led.conn.commit()
     with pytest.raises(sqlite3.IntegrityError):
-        led.resume_team_work("r1", actor="user")
-    assert led.get_team_work("r1")["status"] == "HOLD"  # 回滚未污染
+        led.resume_team_work("r3", actor="user")
+    assert led.get_team_work("r3")["status"] == "HOLD"  # 回滚未污染
 
 
 def test_sm_hold_keeps_current_card(env):
@@ -314,17 +348,23 @@ def test_ep2_resume_terminal_409(env):
     assert resp["ok"] is False and resp["code"] == 409
 
 
-def test_ep2_resume_unique_conflict_409(env):
-    """§1.3: resume 撞 UNIQUE (已有新 ACTIVE run) ⇒ 409 + 人话提示。"""
+def test_ep2_resume_unique_conflict_queued(env):
+    """#244 改判: resume 撞 UNIQUE (已有新 ACTIVE run) ⇒ 不再 409 拒绝,
+    受理并登记「resume 排队」意图 (run 保持 HOLD + hold_reason 前缀标记)。
+    (旧 #210 口径「409 已有执行中的 run」已被 issue #244 用户改判作废)"""
     led, _ = env
     led.create_team_work_run("r1", "s1", "需求1")
     console.api_team_work_hold("r1", {})
     led.create_team_work_run("r2", "s2", "需求2")
     resp = console.api_team_work_hold_resume("r1", {})
-    assert resp["ok"] is False and resp["code"] == 409
-    assert "已有执行中的 run" in resp["error"]
+    assert resp["ok"] is True and resp.get("queued") is True
+    assert resp["status"] == "HOLD"
     assert led.get_team_work("r1")["status"] == "HOLD"
+    assert str(led.get_team_work("r1")["hold_reason"]).startswith("resume_queued|")
     assert led.get_team_work("r2")["status"] == "ACTIVE"
+    # 幂等: 再点 resume 仍在占用 ⇒ was_already, 不重复入队
+    resp2 = console.api_team_work_hold_resume("r1", {})
+    assert resp2["ok"] is True and resp2.get("was_already") is True
 
 
 # ════════════════════════════════════════════════════════════════════

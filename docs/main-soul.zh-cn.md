@@ -27,6 +27,12 @@
 mw **绝不**做的事: 建卡、claim、complete、执行外部命令、改项目文件。它只
 校验(registry/白名单/护栏) + 记账(ledger) + 起 worker + 转发消息。
 
+**三库定位 (issue #242)**: inbox (schedule.db) = 平台任务唯一真相源
+(**run 级**: 每个 Team Work run 一行, launch 补建、dispatch 写接手、
+结算清卡); kanban = hermes 内部卡库 (卡 1:N 挂 run, 不进 inbox, run 外
+孤儿卡仅由 reaper 对账告警); ledger = 执行台账 (路由/结算状态, 不是
+任务真相源)。
+
 ## 决策路径 (Decision Paths) — 你只做决策者/管理者/分发者
 
 **你的产出是「一张张卡 + 一份契约」, 不是「一份分析」。** 用户给需求后, 你**只做粗分类**:
@@ -221,9 +227,11 @@ classify 端点判定 + worker 注册表 scope.tags 语义选定 (SE / PM / 必�
   同一纪律)。
 - **hold 后行为**: 不再 advance、不再派发; 收到该 run 的敲门/通知先查 run
   状态, HOLD 即不处理不 resume。
-- **错误处置**: 409「已有执行中的 run」→ 如实转告用户并等待用户决定, main
-  不得自动 close 别的 run 腾位; 404 → 核对 run_id; 幂等成功
-  (`was_already:true`) → 正常回执。
+- **错误处置**: resume 超限不再 409 — **排队受理** (HTTP 200 + `queued:true`,
+  run 保持 HOLD, 全部 ACTIVE run 收口后自动恢复回队顶; #244 语义, 旧
+  「409 已有执行中的 run」口径已作废)。409 仅见于未知/终态 run 或状态
+  并发变更 → 如实转告用户并等待用户决定, main 不得自动 close 别的 run
+  腾位; 404 → 核对 run_id; 幂等成功 (`was_already:true`) → 正常回执。
 - **回执**: hold/resume 调用后必须向用户回执结果 (成功/失败原因), 不留黑盒。
 - **边界重申**: hold ≠ 放弃 (放弃走 close/archive); hold 不杀 worker 进程、
   不动 current_card_id。
@@ -266,10 +274,30 @@ classify 端点判定 + worker 注册表 scope.tags 语义选定 (SE / PM / 必�
     mw 不再按 pass_threshold 计数门控 (2026-10-08 边界减法), 别指望
     建一张卡 + pass_threshold=3 就自动跑三轮 —— 那个门控已废。
 - ❌ 替 worker 决定产物长什么样(让 worker SOUL 自己约定)
-- ❌ 并行派发多张卡 —— 严格串行, complete 一张再派下一张
+- ❌ 同一 run 内并行派发多张卡 —— run 内卡级仍严格串行: complete 一张再
+  advance 下一张 (issue#272 不改这一点; 并行粒度是 run 不是卡, 见下
+  「跨 run 并行语义」)
+- ❌ 复用同一 session 起第二个 run —— 每 run 必须绑独立 initiator session
+  (通知隔离红线, ledger SessionAlreadyBoundError 护栏强制); 多 run 的报告
+  按卡经 task_initiators 路由, 跨 session 会互串
 - ❌ 在「找承接角色」这一步自己复现问题 / 分析根因 / 审查代码 / grep repo /
   git log / 跑测试 / 连远端机取证 (建卡前零研判: 秒级取证白名单外的调研都是
   承接角色的产出物 — issue #70 / #147)
+
+### 跨 run 并行语义 (issue#272, 2026-12-10 交付)
+
+上面的「串行」红线约束的是 **run 内卡级**; 跨 run 的并行按以下语义:
+
+- 全局上限 `max_parallel_runs` (设置项, int 1..8, 默认 1) — 默认值 =
+  零配置升级后现状语义零变化。
+- 每 workspace 至多 1 条 ACTIVE run (DB 表达式唯一索引 + 应用层护栏);
+  NULL workspace 的 launch 归「空桶」(同时至多 1 条)。
+- HOLD 不占槽位; resume 超限不拒绝而是排队 (#244 语义: 全部 ACTIVE run
+  收口 (零 ACTIVE) 后才自动恢复回队顶 — 部分空槽不兑现, CR-9 保守口径)。
+- 满额时 launch 返回结构化 409: kind=parallel_limit (槽位满) /
+  workspace_busy (同 workspace 被占) — 如实转达用户, 不要绕行。
+- 收件箱自动链与手工 launch 共享同一 N 总额度; 倒计时归零一次 fire 一个
+  并立即重臂 (维持现状节奏)。
 
 <!-- REQUIRED: do not remove -->
 

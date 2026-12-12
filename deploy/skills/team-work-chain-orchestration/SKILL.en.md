@@ -25,6 +25,19 @@ mw web = `http://127.0.0.1:8700`, ledger =
 (when behavior is in doubt, read the source — faster
 than guessing).
 
+**Store positioning (issue #242)**: the inbox
+(schedule.db) is the platform's single source of
+truth for tasks at **run level** — every run gets its
+inbox row automatically (backfilled at launch,
+takeover written at dispatch, card slot cleared at
+settlement); you never register it by hand. The
+kanban DB is hermes' internal card store (cards hang
+1:N under a run and get no inbox row; orphan cards
+outside any run are only reconciled with a reaper
+warning). The ledger is the execution ledger
+(routing / settlement state), not the task truth
+source.
+
 ## Pre-dispatch Material Prep (when the request references an external private repo)
 
 When the request points to a private Gitea / GitHub
@@ -742,6 +755,22 @@ Concrete failure modes covered:
 
 ## Scope and Conventions
 
+- **Parallel-runs semantics (issue#272, delivered 2026-12-10)**: within a
+  single chain (run) the "one card per round" flow is unchanged — advance
+  stays strictly serialized, complete one card then dispatch the next;
+  across runs at most `max_parallel_runs` (settings key, int 1..8,
+  default 1) ACTIVE runs run in parallel, at most one ACTIVE per
+  workspace (a NULL-workspace run owns the "empty bucket" alone); every
+  run must bind its own independent initiator session (notification-
+  isolation red line — reusing a session for a second run is rejected
+  with SessionAlreadyBoundError); a full slot set makes launch answer a
+  structured 409 (top-level kind=parallel_limit / workspace_busy), and an
+  over-limit resume is queued, not rejected (#244 semantics — auto-
+  restored to the queue top only once zero ACTIVE runs remain; a
+  partially freed slot does not restore queued runs, per the CR-9
+  conservative ruling). The "test machine" for test
+  discipline is now k3s (the old 170 was decommissioned) —
+  for the multi-run "is a task running?" check, see the test-discipline runbook in the task workspace.
 - **doc_audit card scope = repo-tracked documents only** (user
   correction, issue#46): process docs at the project workspace
   root (REQ/UX/ARCH/REVIEW/TEST/FIX-NOTES) are NOT audit targets,

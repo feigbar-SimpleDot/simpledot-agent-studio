@@ -19,6 +19,9 @@ services:
     image: ${WORKER_IMAGE:-swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/nousresearch/hermes-agent:v2026.9.24}
     container_name: hermes_${WORKER_NAME:-coder}
     restart: unless-stopped
+    # issue #256: must exceed HERMES_RESTART_DRAIN_TIMEOUT (60s) below, otherwise
+    # docker's default 10s stop grace SIGKILLs the container before drain finishes.
+    stop_grace_period: 90s
     command: gateway run
     # issue #109 (2026-10-26): 删除宿主端口映射 "${WORKER_PORT:-8643}:8642"。
     # worker 经容器内网别名 http://hermes_<name>:8642 被访问 (simple-dot 网络);
@@ -49,6 +52,10 @@ services:
       # (HERMES_LOCAL_STREAM_STALE_TIMEOUT).
       - HERMES_STREAM_READ_TIMEOUT=1800
       - HERMES_LOCAL_STREAM_STALE_TIMEOUT=1800
+      # issue #256: upstream default restart_drain_timeout=0 interrupts in-flight
+      # runs immediately on stop()/SIGTERM; 60s gives active runs a drain window
+      # (restart_after_turn_timeout=1800 covers in-band /restart; the two are complementary).
+      - HERMES_RESTART_DRAIN_TIMEOUT=60
     networks:
       # issue #109 (2026-10-26): 删掉宿主端口映射后, 本手工模版必须接入共享
       # 网络 simple-dot, main 才能经容器内网别名 http://hermes_<name>:8642

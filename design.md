@@ -400,13 +400,18 @@ CREATE TABLE task_resume_requests (
 );
 
 -- Team Work top-level object (one row = one run; run_id is generated at
--- launch, never derived from the manifest). Only one ACTIVE run at a
--- time: the partial UNIQUE index below is the DB-level backstop for the
--- race, and the application-level check must exist alongside it — with
--- neither one alone, a race lets two through. current_card_id is the
--- single dispatchable card of the ACTIVE run; it must be NULL before
--- advance. Orphan PENDING cards (no team_work_run_id) are SKIPped by
--- the reaper; the operator archives them via the close endpoint.
+-- launch, never derived from the manifest). Since issue #272 up to
+-- max_parallel_runs (settings key, default 1) ACTIVE runs coexist
+-- platform-wide: the per-workspace expression UNIQUE index below is the
+-- DB-level backstop (at most one ACTIVE per workspace; NULL-workspace
+-- runs share one "empty bucket"), and the application-level slot check
+-- must exist alongside it — with neither one alone, a race lets two
+-- into the same workspace. (The pre-#272 global single-ACTIVE index
+-- idx_team_work_one_active was dropped by the issue #272 migration —
+-- see DEPLOY.md §5.5.) current_card_id is the single dispatchable card
+-- of each ACTIVE run; it must be NULL before advance. Orphan PENDING
+-- cards (no team_work_run_id) are SKIPped by the reaper; the operator
+-- archives them via the close endpoint.
 CREATE TABLE IF NOT EXISTS team_work_runs (
     run_id              TEXT PRIMARY KEY,
     initiator_session   TEXT NOT NULL,
@@ -428,8 +433,13 @@ CREATE TABLE IF NOT EXISTS team_work_runs (
     hold_actor          TEXT,
     hold_at             REAL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_team_work_one_active
-    ON team_work_runs(status) WHERE status='ACTIVE';
+-- issue #272: per-workspace expression unique index. Created by the
+-- store-init migration (mw/ledger.py Ledger.__init__), NOT by the
+-- SCHEMA constant; COALESCE folds NULL workspaces into one "empty
+-- bucket". The pre-#272 global index idx_team_work_one_active(status)
+-- WHERE status='ACTIVE' is dropped by the same migration.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_team_work_workspace_active
+    ON team_work_runs(COALESCE(project_workspace, '')) WHERE status='ACTIVE';
 ```
 
 > On an existing database four operational columns
@@ -448,7 +458,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_team_work_one_active
 | From | To | Trigger |
 |---|---|---|
 | `ACTIVE` | `HOLD` | `POST /api/team-work/<run_id>/hold` — freeze the chain (§11.7) |
-| `HOLD` | `ACTIVE` | `POST /api/team-work/<run_id>/hold/resume` — thaw; if another ACTIVE run already exists the UPDATE hits the partial UNIQUE index `idx_team_work_one_active` and the endpoint answers `409` |
+| `HOLD` | `ACTIVE` | `POST /api/team-work/<run_id>/hold/resume` — thaw; when the global slot budget is full (or the target workspace already has an ACTIVE run) the resume is **queued, not rejected**: HTTP 200 + `queued:true`, the run stays HOLD and is auto-restored to the queue top once zero ACTIVE runs remain (#244 semantics, issue #272; the per-workspace expression unique index still backs the race); `409` only for terminal runs / concurrent status changes |
 | `HOLD` | `CLOSED` \| `ABORTED` | close is allowed on a HOLD run — a frozen chain can still be terminated (`close_team_work` idempotency gate accepts `ACTIVE` and `HOLD`) |
 | `HOLD` | `ARCHIVED` | archive is allowed on a HOLD run (the terminal UPDATE gate is `IN ('ABORTED','CLOSED','HOLD')`) |
 
@@ -470,6 +480,17 @@ Two hard rulings for `HOLD` (issue #210, PLAN-U §1.3):
 > to avoid the ContractTampered deadlock.
 
 ### 4.3 Inbox task queue store (self-built, `/mw_data/schedule.db`)
+
+**Positioning (issue #242, RULING R-1): the inbox is the platform's single
+source of truth for tasks at run level.** Every Team Work run has exactly
+one inbox row (`schedule_tasks`): created by the queue itself or
+backfilled at launch (`ensure_run_row`), with `current_worker` /
+`takeover_at` / `current_card_id` written at dispatch acceptance and
+`current_card_id` cleared at settlement. The kanban DB is hermes'
+internal card store (cards are 1:N under a run and have no inbox row of
+their own — orphan cards outside any run are only reconciled with a
+warning, never inserted); the ledger remains the execution ledger
+(routing/settlement state), not the task truth source.
 
 Second self-built store, introduced by issue #164. It holds the
 cross-restart state of the inbox task queue — the console tab was
@@ -506,7 +527,10 @@ CREATE TABLE IF NOT EXISTS schedule_tasks (
     session_id   TEXT,
     run_id       TEXT,
     last_error   TEXT,
-    updated_at   REAL NOT NULL
+    updated_at   REAL NOT NULL,
+    current_worker   TEXT,   -- issue #242 R-1 (v4): current card's worker
+    takeover_at      REAL,   -- takeover time (same instant as marker.started_at)
+    current_card_id  TEXT    -- current card of this run (cleared at settlement)
 );
 CREATE INDEX IF NOT EXISTS idx_sched_status_added
     ON schedule_tasks(status, added_at DESC);
@@ -614,8 +638,13 @@ stale. The probe reports three distinct busy reasons — `gateway_busy`
 (the gateway is busy **or** reports active agents), `gateway_probe_unavailable`
 (the probe itself failed) and "not busy" — and they never overwrite each
 other (issue #181); the `busy_reason` enumeration is registered in
-§11.7. The full busy-reason precedence is `inbox_running` (issue #206)
-first, then `active_run`, then the probe reasons.
+§11.7. The full busy-reason precedence depends on the parallel budget
+N = `max_parallel_runs` (issue #272): with N=1 it is `inbox_running`
+(issue #206) first, then `active_run`, then the probe reasons; with N>1
+a running inbox row or an ACTIVE run no longer blocks the schedule on
+its own — the only run-level block is the slots being full
+(`parallel_limit`, `slots_used` ≥ `slots_max`) — and the probe reasons
+are unchanged.
 
 Turning the auto-execute switch off cancels the countdown; turning it
 back on explicitly zeroes it (`restart_countdown`) so the next tick
@@ -1091,9 +1120,19 @@ questions flow to whoever can answer" — one skill fills that gap.
    therefore also exports `HERMES_HOME` alongside `MW_KANBAN_DB`, and
    the console's task-404 message carries a shadow-DB troubleshooting
    hint.
-7. **main's three-process entry**: gateway (foreground) + reaper loop +
-   console, each under a watchdog; deploy new code by `pkill`ing the
-   child process (watchdog restarts), zero container restart.
+7. **main's entry is loader-managed**: gateway (foreground) + reaper
+   loop + console — the two mw loops under watchdogs — plus a
+   one-shot plugins loader (`python3 -m mw.plugins`, run once per
+   container lifecycle before the watchdogs; it scans
+   `plugins/enabled.json` and starts each enabled plugin's start
+   script, always exiting 0 so no plugin can block platform startup;
+   see §12). Plugin processes have **no dedicated watchdog of their
+   own**: a plugin that dies at process level leaves its traceback in
+   `${MW_HOME}/logs/plugins/<name>.log` and recovers only on a
+   container restart. Deploy new code for reaper / console by
+   `pkill`ing the child process (watchdog restarts), zero container
+   restart; enabling/disabling plugins or changing plugin code needs
+   a container restart.
    (Since image v2026.9.24 the gateway is hosted by the image's s6
    `gateway-default` slot — the image's own
    `_maybe_redirect_run_to_s6_supervision` rewrites the entry's
@@ -1552,6 +1591,16 @@ remains the default.
   defaults held solely by `mw/audio_proxy.py`. With no ASR reachable the
   whole feature is inert and the console behaves exactly as it did before
   issue #232.
+- **The plugin configuration section (dynamic).** The notify-specific
+  settings group (`settings.group.notify`, four `notify_*` keys) was
+  removed with the plugin migration; the settings page instead carries
+  a dynamic plugin section that renders each discovered plugin's
+  `plugin.json` config section (one card per plugin, controls inferred
+  from the JSON value type, per-card save writing back to the same
+  file). The platform recognises zero plugin keys — see §12.7. The
+  reference plugin notify resolves its config as plugin.json > env >
+  built-in default, re-read every tick; its scan cursor, logs and env
+  surface are documented in DEPLOY.md §3/§4.
 
 ### 11.3 `POST /api/team-work/launch` boundary (1A)
 
@@ -1687,8 +1736,8 @@ force-skipped by main as an explicit product decision.
 | `/api/soul-template` | GET | worker SOUL generic template content, used to prefill the UI SOUL dialog; the language is resolved by `mw/i18n.resolve_lang()` (`soul_template.en.md` / `soul_template.zh-cn.md`) | frontend |
 | `/api/team-work/launch` | POST | register all cards + dispatch the first | LLM |
 | `/api/team-work/<run_id>/hold` | POST | freeze one ACTIVE run: ACTIVE→HOLD, records hold_reason/actor/time; does not kill the worker and does not clear current_card_id; idempotent on an already-HOLD run (200, was_already:true); 404 unknown run / 409 on a non-ACTIVE run; the run's running inbox task is set to `hold` (schedule_linkage reports the outcome) — issue #210 | frontend (TasksBoardView) / LLM / operator |
-| `/api/team-work/<run_id>/hold/resume` | POST | thaw one HOLD run: HOLD→ACTIVE; a second ACTIVE run ⇒ 409 (partial UNIQUE index); the run's held inbox tasks return to `pending` at the queue head (added_at = min(pending.added_at) − 1); idempotent on an already-ACTIVE run — issue #210 | frontend (TasksBoardView) / LLM / operator |
-| `/api/team-works` | GET | list Team Work runs (`mw/ledger.py:list_team_works`, newest first by `created_at DESC`) with a status whitelist that depends on the query flags: default (no flags) = `ACTIVE` only — the "one current run" semantics, unchanged; `?include_closed=true` = `ACTIVE`/`HOLD`/`CLOSED`/`ABORTED`; `?include_archived=true` = the above plus `ARCHIVED`. `HOLD` became visible under both flags in issue #214 (the board pulls with `include_closed=true`, so a frozen run shows in its history list); the default ACTIVE-only projection never includes `HOLD` | frontend / LLM |
+| `/api/team-work/<run_id>/hold/resume` | POST | thaw one HOLD run: HOLD→ACTIVE; slot-full or workspace-conflict ⇒ queued acceptance (HTTP 200 + `queued:true`, the run stays HOLD, auto-restored to the queue top once zero ACTIVE runs remain — #244 semantics, issue #272); 409 only for terminal runs / concurrent status changes; the run's held inbox tasks return to `pending` at the queue head (added_at = min(pending.added_at) − 1); idempotent on an already-ACTIVE run — issue #210 | frontend (TasksBoardView) / LLM / operator |
+| `/api/team-works` | GET | list Team Work runs (`mw/ledger.py:list_team_works`, newest first by `created_at DESC`) with a status whitelist that depends on the query flags: default (no flags) = `ACTIVE` only — since issue #272 this can list several runs at once (up to `max_parallel_runs`, at most one per workspace; the old "one current run" assumption is retired); `?include_closed=true` = `ACTIVE`/`HOLD`/`CLOSED`/`ABORTED`; `?include_archived=true` = the above plus `ARCHIVED`. `HOLD` became visible under both flags in issue #214 (the board pulls with `include_closed=true`, so a frozen run shows in its history list); the default ACTIVE-only projection never includes `HOLD` | frontend / LLM |
 | `/api/team-work/rotate` | POST | deprecated stub — always `410` with a fixed message: the endpoint was removed in the 2026-10-02 revert and TODO.md advancement is done by main editing the file directly; the route is kept only so legacy callers get an explicit gone-answer | legacy callers (deprecated) |
 | `/api/dispatch` | POST | spawn a worker for one claimed card | LLM |
 | `/api/resume` | POST | relay a clarification answer to the worker's same session | LLM |
@@ -1709,6 +1758,9 @@ force-skipped by main as an explicit product decision.
 | `/api/events` | GET | SSE long connection (`text/event-stream`, one JSON per event line) streaming ledger task events; `?after=<id>` replays missed rows and the client's EventSource auto-reconnects carrying `last-event-id`; chat streaming deliberately does not use this surface — it carries task events, not chat messages (the chat stream goes through the gateway session surface) | LLM / external consumer (not the frontend chat) |
 | `/api/webhooks` | GET / POST | list the registered webhook callbacks (`has_secret` boolean only — the secret is never echoed) / register one (`{url, events[], secret}`; the url must be http(s), a non-list `events` is a 422; 201 on success); matched events are delivered on a daemon thread and delivery failures are logged only; deletion goes through `DELETE /api/webhooks/<id>` | LLM / operator |
 | `/api/settings` | GET / PUT | public settings | frontend |
+| `/api/plugins` | GET | plugin discovery + read-only config projection: walks `plugins/` (validity per plugin — manifest object / `name` == dir name / `config` an object — a bad plugin lands in `skipped[]` with a reason, never a 500), the `enabled` flag mirrors `plugins/enabled.json` (unusable manifest ⇒ all false), sorted by directory name; always read-only, never writes (§12.7) | frontend (SettingsView plugin section) |
+| `/api/plugins/<name>/config` | PUT | write back one plugin's `config` section: `{"config": {…}}` body, validation gates (full gate table in §12.7 — name whitelist, body shape, existence, unknown keys, value-type family, composite read-only; all rejections ride the existing 422 channel), lock-guarded fresh read + merge + `mkstemp`/`os.replace` atomic write, only the `config` section is touched (`name`/`depends`/`start` and unknown top-level fields preserved) | frontend (SettingsView plugin card save) |
+| `/api/plugins/<name>/enabled` | PUT | enable/disable write channel (PLUGIN-UI): `{"enabled": true\|false}` body (strict boolean — int/`"true"`/null/missing are 422), name whitelist + existence gates, lock-guarded fresh read of `enabled.json` + dedupe/append-or-remove + `mkstemp`/`os.replace` atomic write; the success response carries the full post-write projection `{ok, name, enabled, plugins, skipped, note}` so the UI needs no second GET; only `enabled.json` is ever written — `plugin.json` bytes are untouched, so disabling never loses saved config; process start/stop still takes effect after a container restart (no runtime hot switch, §12.3) | frontend (SettingsView plugin card enable/disable) |
 | `/api/compose/generate` | POST | generate worker compose | frontend |
 | `/api/upload` | POST | upload one file to the shared volume (base64 JSON body `{"name", "data"}`, data-URL prefix or bare base64; ≤20 MB per file; the name is sanitised to `[A-Za-z0-9_.-]` and the stored file is `<ts>_<token>_<name>` under `MW_UPLOAD_DIR` (default `/share_workspace/uploads`), so a worker container mounting that same volume can read it by absolute path); answers `{ok, path (absolute), name, bytes}`; over-limit / missing-data / bad-base64 are `422` with a fixed message (no exception echo) — issue #211 (the Team Work dialog attaches files this way and appends the absolute paths to the queued task detail, see §11.2) | frontend (chat attachments; the Team Work dialog) |
 | `/api/attachments/image` | POST | server-side image compression for chat attachments (base64 in, compressed data URL + metadata out; long edge 2048 / JPEG q82 / ≤2 MB target, `413` when still too large — never falls back to the raw image; `503 pillow_unavailable` when Pillow is missing — issue #159) | frontend |
@@ -1727,7 +1779,7 @@ force-skipped by main as an explicit product decision.
 | `/api/cron/jobs/<id>/resume` | POST | resume one paused job (action whitelist; 404 when the job is gone, 409 on a state conflict) | frontend |
 | `/api/cron/jobs/<id>/trigger` | POST | queue one job for the next scheduler tick (action whitelist; next-tick semantics, not a forced fire; 409 on a terminal job) | frontend |
 | `/api/schedule/tasks` | GET / POST | list the schedule queue (GET), pre-ordered server-side in **four bands** (running first, then `pending`, then `paused` — `hold` rows share the `paused` band server-side, issue #210; `mw/schedule.py` is unchanged on this axis), then finished+cancelled — issue #197 split `paused` into its own group; the **frontend** renders the queue as **five groups** (running → hold → pending → paused → done+cancelled): `hold` is an independent group rendered directly above the pending group, not a member of the paused band — issue #214 (UX-V OQ-V-2), §4.5), each group ordered `added_at ASC` with the terminal group ordered by completion moment `finished_at DESC` (§4.5), plus `next_task_id` (the head of the pending queue — **not** the countdown holder, which `/api/schedule/state` exposes as `countdown.next_task_id`; the two differ after a resume, §4.5) — the only schedule read surface that carries the whole list; and queue one schedule task (POST, 201): `detail` is required (400), `priority` must be one of `urgent`/`high`/`normal`/`low` (400), the title is derived from the first non-empty line of `detail`, and the write triggers an immediate re-evaluation of the engine — issue #164 | frontend |
-| `/api/schedule/state` | GET | the schedule engine snapshot: the persisted `auto_execute` switch, the countdown block (`active` / `ends_at` / `remaining_s` / `total_s` / `next_task_id` / `next_task_title`, `null` when no countdown is running; `total_s` = the full countdown length, the progress-bar denominator added in dashboard-ui-20261105 R5; since issue #197 `next_task_id` is the countdown **holder** per §4.5, not necessarily the head of the queue), the `busy_reason` (`inbox_running` / `active_run` / `gateway_busy` / `gateway_probe_unavailable` / `null`; `inbox_running` means an inbox task is in `running` state — issue #206) and the `running_task_id` — issue #164; the `gateway_busy` reason covers both a busy gateway and a gateway reporting active agents, and the probe-unavailable case is kept distinct (issue #181) | frontend |
+| `/api/schedule/state` | GET | the schedule engine snapshot: the persisted `auto_execute` switch, the countdown block (`active` / `ends_at` / `remaining_s` / `total_s` / `next_task_id` / `next_task_title`, `null` when no countdown is running; `total_s` = the full countdown length, the progress-bar denominator added in dashboard-ui-20261105 R5; since issue #197 `next_task_id` is the countdown **holder** per §4.5, not necessarily the head of the queue), the `busy_reason` (`inbox_running` / `active_run` / `gateway_busy` / `gateway_probe_unavailable` / `parallel_limit` / `null`; `inbox_running` means an inbox task is in `running` state — issue #206; `parallel_limit` means the slot budget is full, `slots_used` ≥ `slots_max`, and occurs only when `max_parallel_runs` > 1 — issue #272 C4), the slot counters `slots_used` / `slots_max` (`slots_max` = the effective `max_parallel_runs` budget; `slots_used` = max(ACTIVE runs, running inbox rows) — the two stages of one task occupy one slot, never summed; consumed by the ScheduleView top bar as the persistent slots chip and interpolated into the `parallel_limit` busy hint since the console-multi-parallel-3bugs fix) and the `running_task_id` — issue #164; the `gateway_busy` reason covers both a busy gateway and a gateway reporting active agents, and the probe-unavailable case is kept distinct (issue #181) | frontend |
 | `/api/schedule/settings` | POST | persist the `auto_execute` switch; turning it **off** cancels the running countdown (the ticker drops it within its next tick, because the trigger condition no longer holds); turning it **on** again explicitly zeroes the countdown and starts a **full** five-minute countdown — it does not resume the remaining time of the previous one — issue #164 | frontend |
 | `/api/schedule/tasks/<id>/update` | POST | edit a queued task; only a `paused` task may be edited (409 otherwise) and the row stays `paused` after the edit; `detail` (400 when blank) and `priority` (400 when invalid) are validated — issue #164 | frontend |
 | `/api/schedule/tasks/<id>/pause` | POST | `pending -> paused`; a task that does not exist is a 404, an illegal transition is a 409 — issue #164 | frontend |
@@ -1738,6 +1790,450 @@ force-skipped by main as an explicit product decision.
 | `/api/model/options` | GET | **worker gateway endpoint — not a native console route** (the console never serves this path; it only calls it as a client): returns the worker's real effective model/provider (the worker config.yaml `model.default` — `/v1/models` only echoes the request alias) — issue #236 | console `api_worker_detail` (`mw/console.py:2565`) / frontend worker detail modal (via the `/api/w/<path>` passthrough) |
 | `/health` | GET | health check | monitoring |
 | `/` | GET | serve React UI | user's browser |
+
+---
+
+## 12. Plugin system (plugins/)
+
+A plugin is a self-contained unit that can be started independently at
+platform boot, and whose failure to start must never drag
+the platform down. Three things and only three things follow from that: a
+**directory** (the carrier), **two JSON files** (self-description +
+activation switch), and **one loader** (the starter). Beyond those
+there is deliberately no registry, no database, no index, no SDK, no
+plugin sandbox — the manifest file *is* the registry, the start script
+*is* the lifecycle, and the only contract between a plugin and the
+platform is the directory structure plus two env vars (§12.4).
+
+The reference plugin is **notify** (main's message notification
+plugin), migrated wholesale out of the platform package (`mw/notify/`
+→ `plugins/notify/`, git mv preserving history) so that deleting
+`plugins/notify/` leaves zero notify implementation anywhere in the
+platform code tree. Its config resolution is
+`plugin.json config > env (NOTIFY_*) > built-in defaults`, re-read
+every tick.
+
+### 12.1 Directory layout
+
+`plugins/` lives at the **repo root** (inside the container:
+`/opt/mwroot/plugins`, with `PYTHONPATH=/opt/mwroot`):
+
+```
+repo/
+├── mw/                    # platform code (the loader is mw/plugins.py)
+├── deploy/
+└── plugins/               # the only home for plugins
+    ├── enabled.json       # activation manifest (enabled list only)
+    └── notify/            # one plugin = one directory
+        ├── plugin.json    # plugin self-description
+        ├── start.sh       # default start script
+        ├── __init__.py    # ┐
+        ├── __main__.py    # │
+        ├── runner.py      # │ self-contained plugin implementation
+        └── …              # ┘
+```
+
+### 12.2 plugin.json — plugin self-description
+
+One `plugin.json` per plugin directory, **JSON only** (the whole repo
+is stdlib-first; no YAML/TOML for plugin manifests). Minimum field
+set — exactly four, no fifth:
+
+```json
+{
+  "name": "notify",
+  "config": {
+    "scan_interval_seconds": 60,
+    "confidence_threshold": 0.6,
+    "llm_model": "",
+    "batch_limit": 20
+  },
+  "depends": [],
+  "start": "start.sh"
+}
+```
+
+| Field | Type | Required | Semantics |
+|---|---|---|---|
+| `name` | string | yes | Plugin name, **must equal the directory name** (the directory name is the plugin's only identity; mismatch → loader skips + logs) |
+| `config` | object | optional (treated as `{}`) | The plugin's own config keys and defaults. **The loader neither parses nor validates the contents** — it is handed to the plugin verbatim (the platform does not understand plugin config semantics) |
+| `depends` | string[] | optional (treated as `[]`) | Names (directory names) of other plugins this one depends on; if a dependency did not start successfully → this plugin is skipped + logged |
+| `start` | string | yes | Default start script, path relative to the plugin directory. The loader runs it as `sh <script>` (cwd = plugin directory); the executable bit is not required |
+
+Authoring discipline: all four fields should be written. The loader
+hard-skips on a missing/broken `name` or `start` (or broken JSON),
+and is tolerant of missing `config`/`depends` (defaults apply) — the
+tolerant direction is always "do not start this plugin"; the platform
+is never hurt. Unknown fields are ignored (forward compatible).
+
+### 12.3 enabled.json — activation manifest
+
+`plugins/enabled.json` records **only the list of enabled plugins and
+nothing else**:
+
+```json
+["notify"]
+```
+
+- A JSON array of strings; elements = plugin directory names; array
+  order = start order.
+- Missing file / broken JSON / non-array ⇒ treated as an empty list,
+  one warning logged, zero plugins started, platform boots normally
+  (the outermost fallback layer).
+- Plugin directories not in the manifest: the loader never looks at
+  them (scanning is driven by the manifest, not by the directory
+  listing; a directory existing but not enabled ≠ enabled).
+- Enabling/disabling a plugin = edit this file + restart the platform
+  container. There is **no runtime hot switch** (a file watcher +
+  state machine would be the single largest entity this design could
+  add; it is cut on purpose). Since PLUGIN-UI (2026-12-12) the console
+  settings page also writes this file through
+  `PUT /api/plugins/<name>/enabled` (atomic, lock-guarded — same
+  manifest + restart semantics; the UI action only changes the
+  manifest, process start/stop still needs the restart).
+- Shipped initial content: `[]` (empty list) — preserving the "notify
+  off by default" semantics (outbound calls cost money; default-on
+  would be a behaviour change).
+
+### 12.4 The loader — mw/plugins.py
+
+`deploy/main_entry.sh` calls the loader **once** per container
+lifecycle, after env export and dependency probing and before the
+watchdogs:
+
+```sh
+# plugins loader: scan plugins/ per enabled.json and start each
+# enabled plugin's default start script; any per-plugin problem is
+# skipped + logged only, never blocks platform startup.
+python3 -m mw.plugins || echo "[entry] plugins loader failed (non-fatal)" >&2
+```
+
+Why in the entry script and not inside the console process: the
+console has a 5 s watchdog restart loop — a loader inside it would be
+re-executed repeatedly → duplicate plugin spawns → lock/pidfile
+anti-reentry machinery (a new entity). The entry script runs once per
+container lifecycle, so the loader is a one-shot
+"scan → start → exit" process with no reentrancy problem by
+construction.
+
+- **Path resolution**: plugin root = env `MW_PLUGINS_DIR` >
+  `<repo_root>/plugins` (single source of truth — the console's
+  config API imports `mw/plugins.py::plugins_root()` rather than
+  building a second path logic). The env override is the injection
+  point for isolated tests.
+- **Start sequence** (the pseudo-code is the spec): resolve the
+  manifest; for each name in order — skip duplicates; load
+  `<name>/plugin.json` (missing dir / missing file / broken JSON all
+  land here); require `name` == directory name and a non-empty
+  `start`; skip + log if any dependency did not start; the start
+  script must exist; spawn `sh <script>` with cwd = plugin directory,
+  env extended with `PLUGIN_DIR=<plugin dir>` and `PYTHONPATH`
+  prefixed with the plugins root, stdout/stderr appended to
+  `${MW_HOME}/logs/plugins/<name>.log`, `start_new_session=True`
+  (detached from the loader's lifecycle, non-blocking); log one
+  `started`/`skip <reason>` line per plugin and a summary.
+- **Dependency semantics**: single pass in manifest order — a
+  dependency must be listed before its dependents; unmet dependency →
+  skip. No topological sort, no version resolution: at "a handful of
+  plugins" scale, order convention + skip-with-log is complete (the
+  only necessary semantics of a dependency is "the depended-upon
+  starts first", which one pass satisfies).
+- **Fallback = one uniform mechanism** (no per-plugin special
+  cases): one `try/except` per plugin whose handler only logs and
+  continues; coverage includes missing directory, missing/broken
+  `plugin.json`, bad fields, name mismatch, missing start script,
+  unmet dependency, spawn failure (`OSError`), and an unopenable log
+  file (degrades to DEVNULL + one warning). Four layers of
+  degradation stack in the same direction — manifest level (broken
+  manifest → zero plugins), plugin level (skip), loader level
+  (outermost except → always `return 0`), entry level (`|| echo`) —
+  so **platform startup is never affected by plugins**. No retries,
+  no auto-restart.
+- **Runtime crashes**: the loader does not supervise plugins (no
+  watchdog). In-process resilience is the plugin's own responsibility
+  (notify already has an internal 5 s business restart loop);
+  process-level death stays as a traceback in
+  `${MW_HOME}/logs/plugins/<name>.log`, and recovery means restarting
+  the container. This is an explicit trade-off, not an omission.
+
+### 12.5 Logging
+
+- Loader decision flow: stdout/stderr → container log (`docker
+  logs`), one `started`/`skip` + reason line per plugin.
+- Plugin process output: `${MW_HOME}/logs/plugins/<name>.log`
+  (append; directory created if missing; creation failure degrades to
+  DEVNULL + one loader warning). No rotation in v1 (notify's own
+  business logs have their own RotatingFileHandler).
+- A plugin's internal log locations are its own business (notify:
+  `${MW_HOME}/logs/notify-plugin*.log`).
+
+### 12.6 Adding, removing, disabling, tuning plugins
+
+- **Add**: create `plugins/<name>/` (`plugin.json` + `start.sh`) →
+  add the name to `enabled.json` (or click **[Enable]** on the
+  console plugin card — PLUGIN-UI, see below) → restart the
+  container. Zero platform code changes.
+- **Remove**: `rm -rf plugins/<name>/` (optionally remove the name from
+  `enabled.json` — leaving it is harmless: the loader skips + logs a
+  missing directory) → restart. Platform unaffected.
+- **Disable**: remove the name from `enabled.json` → restart. The
+  console settings page's plugin section also offers an enable/disable
+  action per plugin card (PLUGIN-UI): it writes the same
+  `enabled.json` atomically (lock-guarded fresh read +
+  `mkstemp`/`os.replace`), and the response carries the full
+  post-write projection so the UI updates in place; process
+  start/stop still requires a restart (no runtime hot switch).
+- **Broken plugin**: any flavour of bad (JSON syntax error / script that
+  always crashes / missing dependency) → isolated at startup, platform
+  boots normally.
+- **Tune config keys**: the console settings page's dynamic plugin
+  section (saves write back to `plugin.json`), or edit
+  `plugins/<name>/plugin.json` directly — the two entries are
+  equivalent, one file is the source of truth. The config editing
+  area of a plugin card is only rendered for **enabled** plugins
+  (data-driven show/hide — a disabled card shows a read-only note
+  instead; saved config values are never lost, disabling only writes
+  `enabled.json`). Adding/removing
+  plugins themselves stays a manual directory operation (there is no
+  management UI).
+
+### 12.7 Dynamic plugin configuration surface (console)
+
+The web console shows each plugin's config keys **dynamically**:
+plugins are discovered from `plugins/` + `enabled.json`, the `config`
+section of each `plugin.json` is rendered into a settings section
+(control types inferred from the JSON value type), and saving writes
+back to `plugin.json`.
+
+**Decoupling red line (the highest constraint of this section)**: no
+platform code knows any concrete plugin key — zero hard-coded plugin
+names or config keys in the console/frontend code. The platform only
+recognises **JSON value-type families** (bool/int/float/str/composite)
+and the **four-field `plugin.json` contract**; it recognises zero
+config semantics. Value-range clamping stays with the plugin itself
+(the loader's "does not parse `config` contents" rule is unchanged;
+the config surface adds only JSON value-type validation and an
+existing-keys whitelist — no semantics, no ranges).
+
+**`GET /api/plugins`** — discovery + read-only projection (always
+read-only, never writes): for every subdirectory, per-plugin
+try/except absorbs any single bad plugin into `skipped[]`
+(`{name, reason}`), so one bad plugin never sinks the list.
+Validity here is **config-file level** (manifest is an object /
+`name` == directory name / `config` is an object or absent) — it
+deliberately does not mirror the loader's start-level checks (start
+script existence, dependencies started): this surface means "config
+is tunable", not "is running". A plugin with a missing start script
+can still have its config pre-set; the `enabled` flag honestly
+reflects `enabled.json` and never fakes runtime state. Plugins are
+sorted by directory name (deterministic; the manifest order is a
+start-order semantic, not a UI semantic). An unusable `enabled.json`
+⇒ every plugin reports `enabled: false` (consistent with the loader's
+"broken manifest → zero plugins" semantics), reported as no separate
+error. Response shape:
+`{"plugins": [{"name", "enabled", "config"}], "skipped": [{"name", "reason"}], "note"}`.
+
+**`PUT /api/plugins/<name>/config`** — write-back with validation
+gates. Request body: `{"config": {<key>: <value>, …}}` (a wrapped
+section, not flat — `plugin.json`'s top level also carries
+`name`/`depends`/`start`, so the explicit `config` wrapper removes
+ambiguity). Response 200:
+`{"ok": true, "plugin": <name>, "config": <the written config section>}`.
+
+All rejections are `ValueError` → the existing 422 channel (no new
+error machinery). Gate table (as implemented):
+
+| # | Gate | Rejects when | Note |
+|---|---|---|---|
+| 1 | name whitelist | name does not match `^[A-Za-z0-9_.\-]+$` or is `.`/`..` | path-traversal defence, first and always |
+| 3 | body shape | payload not an object / `config` section missing or not an object | **implemented ahead of gate 2 on purpose**: a malformed request body is rejected before touching disk / entering the critical section |
+| 2 | existence | plugins dir missing / `<name>/` dir missing / `plugin.json` missing, broken, or name-mismatched | checked inside the lock, against fresh disk state |
+| 4 | unknown keys | any submitted key not in the **current file's** `config` section (whitelist = existing keys; adding a key via the UI is not supported — a new config key = hand-editing `plugin.json`) | unknown-key gate precedes the type gate (same discipline as the settings type gate) |
+| 5 | value-type family | see the table below | expected type is anchored to the **current file value's** JSON type — `plugin.json` is the schema; the platform keeps no separate schema file |
+| 6 | read-only values | current value is object/array/null (composite values render no edit control; the backend rejects them too = defence in depth) | |
+
+Because gate 3 runs before gate 2, the gate *numbers* are not the
+runtime order; the only observable difference is in the **compound
+failure** case (plugin missing/broken **and** body also malformed):
+the answer is the body-shape message rather than the existence
+message. Both ride the same 422 channel, there is no write-side
+difference, and gate 1's path-traversal defence still runs first —
+no security impact. This is a deliberate design choice recorded here
+so the order is not "corrected" back by mistake.
+
+Type-family gate:
+
+| Current value type | Accepts | Stored as | Note |
+|---|---|---|---|
+| bool | bool only | bool | int 1/0 rejected (bool checked first) |
+| int | int only (not bool) | int | float 2.5 and string "60" rejected — type pollution is rejected at the entry |
+| float | int or float (not bool) | **float** (an int submission is coerced to float) | deliberate widening: a 0.6 key accepts 1 ⇒ stores 1.0, the file's type stays stable |
+| str | str only | str | empty string is legal |
+| object/array/null | rejected | — | gate 6 |
+
+**Write-back protocol** (concurrency/atomicity, mirroring the
+settings-save fix): under a module-level singleton lock — re-read
+`plugin.json` **inside the lock** (a hand edit that happened before
+the save is merged, not lost), run gates 4/5/6 against the fresh
+config (not against the copy served by GET), merge only the
+`config` section (`name`/`depends`/`start` and any unknown top-level
+fields are preserved verbatim — forward compatible), then
+`mkstemp` + `os.replace` in the plugin directory for an atomic
+publish; on any exception the temp file is unlinked and the error
+re-raised. Residual cross-process exposure: a host-side hand edit
+concurrent with a console save is last-writer-wins — the same
+exposure class as `settings.json` (the only runtime writer is the
+console process; hand editing is an ops action), so no fcntl/etag
+entity is introduced. No separate size gate — the existing global
+body-size pre-read gate applies, and the closed key set (gate 4)
+already confines writes to existing keys. No new auth entity — the
+console's existing trust posture is unchanged; the defences are gate
+1/2 (name whitelist + the directory must really exist under the
+plugins root), config-section-only writes, and existing-keys-only
+writes. Idempotent: replaying the same payload yields the same
+result.
+
+**Frontend — the SettingsView plugin section** (reuses the existing
+structure; no new page/route/navigation entity): a "Plugin
+Configuration" section after the platform settings groups. Loading
+failures are isolated — one dim failure line in that section, the
+platform settings area keeps working (the same isolation philosophy
+as the loader). One card per plugin: title = plugin name (mono) +
+enabled/disabled badge (from the GET `enabled` flag); one row per
+config key reusing the existing row layout (for **enabled** plugins
+only — PLUGIN-UI gates the config area by `enabled`; a disabled card
+renders zero config rows + a read-only note and an [Enable] action
+only, see **Frontend — enable/disable on the plugin card** below),
+labels rendered as the
+raw key name (plugin keys have no i18n entries — data, not copy).
+Control type is inferred from the value's JS type, same families as
+the backend gates: boolean → checkbox (submitted as `!!checked`);
+integer (`Number.isInteger`, by **value**, never by key name) → text
+input (`parseInt`, NaN → inline error); float → text input
+(`Number`, !isFinite → inline error); string → text input (any
+string legal); object/array/null → read-only dim text
+(`JSON.stringify`), never submitted. Each **enabled** card has its
+own save button (platform settings and plugin configs are two
+independent resources — `settings.json` vs `plugins/<name>/plugin.json`
+— and independent submits avoid cross-resource partial-failure
+ambiguity; a **disabled** card has no save button at all — PLUGIN-UI
+gates the config area by `enabled`, see **Frontend — enable/disable
+on the plugin card** below);
+the sticky bottom save bar keeps owning platform settings only.
+Empty config ⇒ one "no config keys" dim line; empty plugin list ⇒
+"no plugins found"; non-empty `skipped` ⇒ one dim "skipped:
+name (reason)" line. All new UI strings live in the
+`settings.plugins.*` i18n subtree (20 keys as of PLUGIN-UI — the
+original 12 + 8 enable/disable keys; en + zh-cn in sync);
+plugin key names / values / reasons never pass through i18n.
+
+**`PUT /api/plugins/<name>/enabled`** — enable/disable write channel
+(PLUGIN-UI, 2026-12-12). Request body: `{"enabled": true|false}`
+(**strict boolean** — int 1/0, `"true"`, null, missing are all 422;
+bool is an int subclass, so `isinstance(v, bool)` is checked
+explicitly). Response 200:
+`{"ok": true, "name": <name>, "enabled": <bool>, "plugins": [...],
+"skipped": [...], "note": "..."}` — the **full post-write
+projection** (re-projected via the GET surface), so the UI calibrates
+from the response alone with no second GET. Gates (all `ValueError` →
+the existing 422 channel): 1 name whitelist (same regex + reserved
+names as the config write), 2 body shape (strict boolean), 3
+existence + sanity (directory present + `plugin.json` readable,
+lock-internal fresh check — a junk directory never lands on the
+manifest). Write protocol: under the same `_PLUGIN_CFG_LOCK`
+critical section as the config write, fresh-read `enabled.json`
+(missing / broken JSON / non-array ⇒ treated as `[]` and rebuilt —
+same semantics as the loader and the GET projection), filter
+non-string entries, dedupe preserving order, then **append at the
+tail** when enabling (idempotent — already-enabled is a no-op) or
+**remove all occurrences** when disabling, then `mkstemp` +
+`os.replace` atomic publish (temp-file failure ⇒ unlink + re-raise ⇒
+the outer 500 `internal_error` channel, no echo). Only
+`enabled.json` is ever written — `plugin.json` bytes are untouched
+(guard test G16 asserts byte-identity), so disabling never loses
+saved config; re-enabling shows the saved values again. The platform
+does **not** interpret `depends` (zero semantic recognition — the
+red line): enabling appends at the tail; if a dependency is not yet
+enabled, the loader skips + logs on the next start (existing
+degradation). Process start/stop takes effect after a container
+restart — no runtime hot switch (§12.3). Concurrency: last-writer-
+wins under the lock (the manifest is a set; no etag entity, same
+posture as `settings.json`).
+
+**Frontend — enable/disable on the plugin card** (PLUGIN-UI): each
+card's action area now renders `[Disable]` (ghost, outlined) +
+`[Save]` for enabled plugins, or `[Enable]` (primary) for disabled
+ones; while a toggle request is in flight both actions disable and
+the target button shows the existing `.spin` spinner. Success ⇒ the
+card recalibrates from the response projection (badge flips, config
+area shows/hides instantly per the new `enabled` value — a disabled
+card renders **zero** config rows, removed from the DOM, plus a
+read-only note) and an inline confirmation line appears (✓ Enabled /
+✓ Disabled · takes effect after service restart — the `_a` i18n
+group; a `_b` group without the restart clause is also shipped for
+a future hot-switch decision, currently unreferenced). Failure ⇒ no
+state change (the badge keeps its value — no false success), an
+inline error line appears next to the action, retryable. The
+confirmation line persists until the next action or reload (no
+toast timer). The plugin-section shell (title / hint / load-failed /
+empty / list / skipped) is unchanged.
+
+**When a save takes effect is decided by the plugin itself**: notify
+re-reads its config every tick ⇒ the next scan cycle picks changes up
+hot, no restart; a plugin that only reads config at startup ⇒ needs
+a container restart. The UI hint is the generic "when a change takes
+effect is up to the plugin itself" — the platform makes no
+effectiveness promise for any plugin (zero semantic recognition).
+The platform does not validate value ranges (out-of-range thresholds
+are clamped on the plugin's read side — the notify precedent), and
+the UI never shows a plugin's private ranges.
+
+**Explicitly not built** (entity additions considered and rejected):
+enable/disable management UI/API **is built** (PLUGIN-UI, 2026-12-12:
+`PUT /api/plugins/<name>/enabled` writes `enabled.json` atomically —
+gates + lock + `mkstemp`/`os.replace`, full post-write projection in
+the response; the settings page renders enable/disable buttons per
+plugin card); activation semantics are unchanged (manifest + restart
+for process start/stop — no runtime hot switch); no add/remove/rename
+plugin UI (directory
+operations *are* the management; a delete API surface would be a
+dangerous entity); no adding config keys via the UI (new keys are
+written by the plugin author into `plugin.json`; the platform does
+not invent schemas); no composite-value edit controls (a JSON
+editor is a big entity at handful-of-plugins scale); no config
+history/version/rollback UI (`plugin.json` lives in the git
+worktree — git is the history); no etag/If-Match optimistic locking;
+no auth (existing console trust posture); no hot-reload push/SSE (the
+save response already carries the new config section and the
+frontend updates in place).
+
+### 12.8 Deployment mounts — the plugins tree is writable (rw)
+
+The config surface writes back to `plugin.json`, and the console
+process runs inside the main container, so the plugins mount **must
+be writable** — the earlier read-only premise ("plugins never write
+to their own directory") is superseded:
+
+- `deploy/main.compose.yaml`: `./plugins:/opt/mwroot/plugins`
+  **without** `:ro` (rw). Precedent: the `./data/mw_data` bind mount
+  (also no `:ro`) — no new trust posture or uid semantics.
+- `deploy/k3s/manifests/03-main-deployment.yaml`: the plugins volume
+  mount keeps `subPath: plugins` but drops `readOnly`. **Empirical
+  correction**: dropping the mount-level `readOnly` alone is *not*
+  enough — `pvc-code`'s `accessModes: ReadOnlyMany` makes kubelet
+  force read-only at the **volume** level, so the PV and PVC
+  `accessModes` must both change to `ReadWriteOnce`
+  (`01-persistent-volumes.yaml`). RWO holds under single-node
+  hostPath deployment semantics (every other PVC in the file is RWO);
+  the worker template does not mount the code volume at all.
+- Worker containers do **not** mount `plugins` (unchanged).
+- Acknowledged side effect: a console config save produces an
+  uncommitted diff in the host repo worktree (config values are user
+  data; writing them back to the source of truth is the point). Git
+  hygiene is ops' business; the platform does not manage it.
+- `tests/test_plugin_deploy_mounts.py` pins all of the above (rw
+  assertions + the RWO accessModes guard + the worker-does-not-mount
+  guard), so a regression back to read-only fails the suite.
 
 ---
 

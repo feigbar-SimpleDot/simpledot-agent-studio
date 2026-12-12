@@ -181,13 +181,14 @@ if __name__ == '__main__':  # noqa: F811
     # ══ T-158-E 超限 ═════════════════════════════════════════════
     print("\n[T-158-E 体积上限]")
     expect_err(lambda: cf.api_fs_upload("p1", "", "big.bin",
-                                        os.urandom(21 * 1024 * 1024)),
-               codes=(413,), tag="21MB 上传")
+                                        os.urandom(cf.FS_UPLOAD_MAX_BYTES + 1)),
+               codes=(413,), tag="超限上传 (FS_UPLOAD_MAX_BYTES+1)")
     check("超限无残留文件", not (PROJ / "big.bin").exists())
-    r = cf.api_fs_upload("p1", "", "exact20.bin",
-                         os.urandom(20 * 1024 * 1024))
-    check("恰好 20MB 成功 (边界含端点)", r["ok"] and r["size"] == 20 * 1024 * 1024)
-    (PROJ / "exact20.bin").unlink()
+    r = cf.api_fs_upload("p1", "", "exact_max.bin",
+                         os.urandom(cf.FS_UPLOAD_MAX_BYTES))
+    check("恰好 FS_UPLOAD_MAX_BYTES 成功 (边界含端点)",
+          r["ok"] and r["size"] == cf.FS_UPLOAD_MAX_BYTES)
+    (PROJ / "exact_max.bin").unlink()
 
     # ══ T-158-F 二次确认 (AC-158-2) ══════════════════════════════
     print("\n[T-158-F confirm 闸门]")
@@ -302,7 +303,7 @@ if __name__ == '__main__':  # noqa: F811
     code, body = post("/api/fs/upload", {"project": "p1", "data": ""})
     check("路由 upload 缺 data 400", code == 400)
     code, body = post("/api/fs/upload", {"project": "p1", "data": "!!!"},
-                      body_bytes=29 * 1024 * 1024)
+                      body_bytes=cf.FS_UPLOAD_MAX_BODY + 1)
     check("路由 upload 请求体超限 413", code == 413)
     code, body = post("/api/fs/delete", {"project": "p1", "path": "rt.txt"})
     check("路由 delete 缺 confirm 400", code == 400
